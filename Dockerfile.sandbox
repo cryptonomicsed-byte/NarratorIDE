@@ -1,0 +1,24 @@
+# Minimal Alpine sandbox image for isolated terminal sessions.
+# Build: docker build -f Dockerfile.sandbox -t narrator-ide-sandbox:latest .
+# No network access at runtime (NetworkMode: none in SandboxManager).
+
+FROM alpine:3.19
+
+# Basic dev tools — no package manager after this layer
+RUN apk add --no-cache \
+    bash \
+    git \
+    curl \
+    jq \
+    nodejs \
+    npm \
+    python3 \
+    && addgroup -S sandbox \
+    && adduser -S -G sandbox sandbox \
+    && mkdir -p /workspace \
+    && chown sandbox:sandbox /workspace
+
+USER sandbox
+WORKDIR /workspace
+
+CMD ["tail", "-f", "/dev/null"]

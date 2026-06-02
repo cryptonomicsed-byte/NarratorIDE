@@ -9,6 +9,8 @@ const { PERSONAS, TONES, getPersona } = require('./personas');
 const { StreamingLLMRouter } = require('./streaming-llm-router');
 const { SovereignTTSRouter } = require('./sovereign-tts-router');
 const { NarrationQueue } = require('./narration-queue');
+const infra = require('./infrastructure');
+const { logger } = require('./logger');
 
 class WebSocketHandler {
   /**
@@ -115,17 +117,27 @@ class WebSocketHandler {
       );
       this.clients.set(clientId, { ws, sessionId: null, cursor: null, narrationQueue });
 
-      console.log(`[${clientId}] Client connected. Total: ${this.clients.size}`);
-      
-      // Broadcast join
+      const clientIp = req.socket.remoteAddress || 'unknown';
+      logger.info({ clientId, clientIp, total: this.clients.size }, 'Client connected');
       this.broadcast({ type: 'user-join', clientId, total: this.clients.size });
 
       ws.on('message', async (raw) => {
         try {
           const message = JSON.parse(raw);
+
+          // Per-endpoint rate limiting: LLM-triggering events have tighter budgets
+          const rateLimitedTypes = ['code-change', 'narrate', 'terminal-input'];
+          if (rateLimitedTypes.includes(message.type)) {
+            const allowed = await infra.checkWsLimit(clientIp, message.type);
+            if (!allowed) {
+              this._send(clientId, { type: 'error', error: 'Rate limit exceeded. Slow down.' });
+              return;
+            }
+          }
+
           await this._route(clientId, message);
         } catch (err) {
-          console.error('Message handling error:', err);
+          logger.error({ clientId, err }, 'Message handling error');
           this._send(clientId, { type: 'error', error: err.message });
         }
       });
@@ -137,7 +149,7 @@ class WebSocketHandler {
           client.narrationQueue.destroy();
         }
         this.clients.delete(clientId);
-        console.log(`[${clientId}] Client disconnected. Total: ${this.clients.size}`);
+        logger.info({ clientId, total: this.clients.size }, 'Client disconnected');
 
         // Broadcast leave
         this.broadcast({ type: 'user-leave', clientId, total: this.clients.size });

@@ -9,6 +9,11 @@ const http = require('http');
 const path = require('path');
 require('dotenv').config();
 
+const { rateLimit } = require('express-rate-limit');
+const { logger, getHealth } = require('./logger');
+const infra = require('./infrastructure');
+const SandboxManager = require('./sandbox-manager');
+
 const Narrator = require('./narrator');
 const TTSEngine = require('./tts');
 const FileSystemManager = require('./file-system');
@@ -28,6 +33,16 @@ const wss = new WebSocket.Server({ server });
 
 // Middleware
 app.use(express.json());
+
+// REST rate limiting: 100 requests / 15 min per IP
+app.use(rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please try again later.' },
+  skip: (req) => req.path === '/api/health',  // Health checks are never rate-limited
+}));
 
 // Determine workspace root (configurable via env)
 const WORKSPACE_ROOT = process.env.WORKSPACE_ROOT || process.cwd();
@@ -69,6 +84,10 @@ const vibeHandler = new VibeWebSocketHandler(wsHandler, vibeOrchestrator, fileSy
 // Inject vibe handler into the main WS router
 wsHandler.vibeHandler = vibeHandler;
 
+// Initialize sandbox pool (gracefully no-ops if Docker unavailable)
+const sandboxManager = new SandboxManager();
+sandboxManager.initialize().catch(() => {});
+
 // Start file watching
 fileSystem.startWatching();
 
@@ -92,15 +111,10 @@ app.use(express.static(path.join(__dirname, '../web')));
 
 // ── REST API ────────────────────────────────────────────────
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    version: '2.0.0',
-    clients: wsHandler.clients.size,
-    currentLanguage: narrator.currentLanguage,
-    currentTone: narrator.currentTone,
-    workspace: WORKSPACE_ROOT
-  });
+app.get('/api/health', async (req, res) => {
+  const health = await getHealth(wsHandler, narrator, tts, infra);
+  health.workspace = WORKSPACE_ROOT;
+  res.status(health.status === 'ok' ? 200 : 503).json(health);
 });
 
 app.get('/api/personas', (req, res) => {
@@ -180,11 +194,12 @@ app.use((req, res) => {
 // ── Cleanup ─────────────────────────────────────────────────
 
 function cleanup() {
-  console.log('\n🛑 Shutting down...');
+  logger.info('Shutting down...');
   fileSystem.stopWatching();
   terminalManager.destroyAll();
-  server.close();
-  process.exit(0);
+  sandboxManager.destroyAll().finally(() => {
+    server.close(() => process.exit(0));
+  });
 }
 
 process.on('SIGINT', cleanup);
@@ -194,14 +209,13 @@ process.on('SIGTERM', cleanup);
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`\n✨ NarratorIDE v2.0 running on http://localhost:${PORT}`);
-  console.log(`🎙️  WebSocket: ws://localhost:${PORT}`);
-  console.log(`📂 Workspace: ${WORKSPACE_ROOT}`);
-  console.log(`📚 Personas: ${Object.keys(PERSONAS).join(', ')}`);
-  console.log(`🎨 Tones: ${Object.keys(TONES).join(', ')}`);
-  console.log(`🤖 Clawbot: ${clawbotService.apiKey ? 'enabled' : 'no API key — disabled'}`);
-  console.log(`🔊 TTS: ${tts.apiKey ? 'ElevenLabs' : 'browser SpeechSynthesis fallback'}`);
-  console.log(`🎙️  Vibe Coder: ${vibeOrchestrator.coderModel} + ${vibeOrchestrator.narratorModel}`);
-  console.log(`   Vibe UI: http://localhost:${PORT}/`);
-  console.log(`   Classic IDE: http://localhost:${PORT}/ide\n`);
+  logger.info({
+    port: PORT,
+    workspace: WORKSPACE_ROOT,
+    tts: tts.apiKey ? 'elevenlabs' : 'sovereign-tts',
+    llmProvider: process.env.LLM_PROVIDER || 'claude',
+    clawbot: !!clawbotService.apiKey,
+    vibeCoderModel: vibeOrchestrator.coderModel,
+    vibeNarratorModel: vibeOrchestrator.narratorModel,
+  }, `NarratorIDE v2.0 running on http://localhost:${PORT}`);
 });

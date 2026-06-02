@@ -10,6 +10,7 @@
 const crypto = require('crypto');
 const { createPatch } = require('diff');
 const { getPersona, getTone } = require('./personas');
+const infra = require('./infrastructure');
 
 class NarrationQueue {
   /**
@@ -82,62 +83,71 @@ class NarrationQueue {
     const tone = change.tone || this.narratorRef.currentTone;
     const persona = getPersona(language);
 
+    const cacheKey = crypto.createHash('sha256')
+      .update(`${change.after || ''}|${language}|${tone}`)
+      .digest('hex');
+
+    // Check narration cache before hitting the LLM
+    const cached = await infra.cacheGet(cacheKey);
+    if (cached) {
+      this.sendFn({ type: 'narration-token', content: cached });
+      const cachedStream = (async function* () { yield cached; })();
+      const audioStream = this.ttsRouter.synthesizeStream(cachedStream, 'edge');
+      for await (const audioChunk of audioStream) {
+        if (this._destroyed) break;
+        this.sendFn({ type: 'narration', data: { text: cached, language, tone, persona, audio: audioChunk.toString('base64'), timestamp: new Date() } });
+      }
+      return;
+    }
+
     const systemPrompt = this._buildSystem(persona, tone);
     const userPrompt = this._buildPrompt(change);
     const provider = process.env.LLM_PROVIDER || 'claude';
 
+    if (!infra.isProviderOpen(provider)) {
+      console.warn(`[NarrationQueue] Circuit open for ${provider}, skipping narration`);
+      return;
+    }
+
     try {
-      const textStream = this.streamingLlm.stream(provider, userPrompt, systemPrompt);
-      const audioStream = this.ttsRouter.synthesizeStream(
-        this._teeText(textStream, language, persona, tone),
-        'edge'
-      );
+      let capturedText = '';
+      const self = this;
+
+      const teedStream = (async function* () {
+        try {
+          for await (const token of self.streamingLlm.stream(provider, userPrompt, systemPrompt)) {
+            if (self._destroyed) break;
+            capturedText += token;
+            self.sendFn({ type: 'narration-token', content: token });
+            yield token;
+          }
+          infra.recordSuccess(provider);
+        } catch (err) {
+          infra.recordFailure(provider);
+          throw err;
+        }
+      })();
+
+      const audioStream = this.ttsRouter.synthesizeStream(teedStream, 'edge');
 
       for await (const audioChunk of audioStream) {
         if (this._destroyed) break;
-        // Each chunk is a complete sentence's audio — send it immediately
         this.sendFn({
           type: 'narration',
-          data: {
-            text: null,  // text is already sent incrementally via narration-token
-            language,
-            tone,
-            persona,
-            audio: audioChunk.toString('base64'),
-            timestamp: new Date(),
-          },
+          data: { text: null, language, tone, persona, audio: audioChunk.toString('base64'), timestamp: new Date() },
         });
+      }
+
+      // Send final full-text message and populate cache
+      if (capturedText) {
+        this.sendFn({
+          type: 'narration',
+          data: { text: capturedText, language, tone, persona, audio: null, timestamp: new Date() },
+        });
+        await infra.cacheSet(cacheKey, capturedText);
       }
     } catch (err) {
       console.error('[NarrationQueue] pipeline error:', err.message);
-    }
-  }
-
-  /**
-   * Tees the text stream: forwards each token to the client as narration-token,
-   * and re-yields it for the TTS router to consume.
-   */
-  async *_teeText(textStream, language, persona, tone) {
-    let fullText = '';
-    for await (const token of textStream) {
-      if (this._destroyed) break;
-      fullText += token;
-      this.sendFn({ type: 'narration-token', content: token });
-      yield token;
-    }
-    // After streaming completes, send a final narration message with full text (no audio)
-    if (fullText) {
-      this.sendFn({
-        type: 'narration',
-        data: {
-          text: fullText,
-          language,
-          tone,
-          persona,
-          audio: null,
-          timestamp: new Date(),
-        },
-      });
     }
   }
 

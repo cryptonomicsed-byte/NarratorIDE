@@ -151,16 +151,18 @@ export class AudioQueue {
     utterance.pitch = entry.pitch || 1.0;
     utterance.volume = this.volume;
 
-    utterance.onend = () => {
-      this.isPlaying = false;
-      this._processNext();
-    };
-
-    utterance.onerror = () => {
-      this.isPlaying = false;
-      this._processNext();
-    };
+    utterance.onend = () => this._processNext();
+    utterance.onerror = () => this._processNext();
 
     window.speechSynthesis.speak(utterance);
+  }
+
+  /**
+   * Convenience method for the streaming narration pipeline.
+   * Accepts a base64 MP3 audio chunk (from narration_audio WS message)
+   * and queues it for sequential playback.
+   */
+  enqueue(base64Audio) {
+    this.add(null, base64Audio);
   }
 }
