@@ -130,13 +130,23 @@ class VibeOrchestrator extends EventEmitter {
 
       const coderStream = this._streamCoder(prompt, context, session);
 
-      let narrationInterval;
       const pendingNarrations = [];
+      let narrationWorkerRunning = false;
 
-      narrationInterval = setInterval(async () => {
-        const n = await flushNarration();
-        if (n) pendingNarrations.push(n);
-      }, 2000);
+      const scheduleNarration = () => {
+        if (narrationWorkerRunning || !thinkingBuffer.trim() || !session.isActive) return;
+        narrationWorkerRunning = true;
+        // Run async but don't await — fire-and-forget with reentrancy guard
+        flushNarration().then((n) => {
+          if (n) pendingNarrations.push(n);
+        }).catch((err) => {
+          console.error('[VibeOrchestrator] narration worker error:', err.message);
+        }).finally(() => {
+          narrationWorkerRunning = false;
+          // If thinking accumulated while we were processing, schedule another run
+          if (thinkingBuffer.trim() && session.isActive) scheduleNarration();
+        });
+      };
 
       let lineBuffer = '';
 
@@ -152,6 +162,7 @@ class VibeOrchestrator extends EventEmitter {
               source: 'coder',
               sessionId,
             };
+            scheduleNarration();
           }
 
           if (chunk.code) {
@@ -249,7 +260,7 @@ class VibeOrchestrator extends EventEmitter {
           };
         }
       } finally {
-        clearInterval(narrationInterval);
+        // No interval to clear — scheduleNarration() is event-driven
       }
 
       if (currentFile && currentCode) {

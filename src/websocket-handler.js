@@ -6,6 +6,9 @@
 const WebSocket = require('ws');
 const { v4: uuidv4 } = require('uuid');
 const { PERSONAS, TONES, getPersona } = require('./personas');
+const { StreamingLLMRouter } = require('./streaming-llm-router');
+const { SovereignTTSRouter } = require('./sovereign-tts-router');
+const { NarrationQueue } = require('./narration-queue');
 
 class WebSocketHandler {
   /**
@@ -30,8 +33,12 @@ class WebSocketHandler {
     this.clawbotService = clawbotService;
     this.thinkingNarrator = thinkingNarrator;
 
-    /** @type {Map<string, {ws: WebSocket, sessionId: string|null}>} */
+    /** @type {Map<string, {ws: WebSocket, sessionId: string|null, narrationQueue: NarrationQueue}>} */
     this.clients = new Map();
+
+    // Singletons shared across all per-client queues
+    this.streamingLlm = new StreamingLLMRouter();
+    this.ttsRouter = new SovereignTTSRouter();
 
     this._wireServices();
     this._wireConnections();
@@ -87,9 +94,26 @@ class WebSocketHandler {
    * Set up the WebSocket connection handler
    */
   _wireConnections() {
-    this.wss.on('connection', (ws) => {
+    this.wss.on('connection', (ws, req) => {
+      // Mirror the REST authMiddleware: reject if APP_API_KEY is set but not provided
+      const apiKey = process.env.APP_API_KEY;
+      if (apiKey) {
+        const url = new URL(req.url, 'http://localhost');
+        const provided = url.searchParams.get('api_key') || req.headers['x-api-key'];
+        if (provided !== apiKey) {
+          ws.close(4001, 'Unauthorized');
+          return;
+        }
+      }
+
       const clientId = uuidv4();
-      this.clients.set(clientId, { ws, sessionId: null, cursor: null });
+      const narrationQueue = new NarrationQueue(
+        this.streamingLlm,
+        this.ttsRouter,
+        (msg) => this._send(clientId, msg),
+        this.narrator
+      );
+      this.clients.set(clientId, { ws, sessionId: null, cursor: null, narrationQueue });
 
       console.log(`[${clientId}] Client connected. Total: ${this.clients.size}`);
       
@@ -108,8 +132,9 @@ class WebSocketHandler {
 
       ws.on('close', () => {
         const client = this.clients.get(clientId);
-        if (client && client.sessionId) {
-          this.terminalManager.destroySession(client.sessionId);
+        if (client) {
+          if (client.sessionId) this.terminalManager.destroySession(client.sessionId);
+          client.narrationQueue.destroy();
         }
         this.clients.delete(clientId);
         console.log(`[${clientId}] Client disconnected. Total: ${this.clients.size}`);
@@ -330,49 +355,24 @@ class WebSocketHandler {
 
   // ─── Narration handlers ───────────────────────────────────────────
 
-  async _handleCodeChange(clientId, msg) {
-    const { code, language, filename, tone, previousCode, summary } = msg;
+  _handleCodeChange(clientId, msg) {
+    const { code, language, filename, tone, previousCode } = msg;
+    const client = this.clients.get(clientId);
+    if (!client) return;
 
-    let gitDiff = null;
-    if (filename) {
-      gitDiff = await this.gitManager.getDiff(filename);
-    }
-
-    const codeChange = {
+    client.narrationQueue.enqueue({
+      filePath: filename || 'untitled',
       before: previousCode || '',
-      after: code,
-      summary: summary || `Updated ${filename || 'code'}`,
-      gitDiff
-    };
-
-    const narration = await this.narrator.narrate(codeChange, {
-      filename,
-      language: language || undefined,
+      after: code || '',
+      language: language || this.narrator.currentLanguage,
       tone: tone || this.narrator.currentTone,
     });
 
-    if (!narration) return;
-
-    // Track analytics
     this.analytics.trackNarration(
-      this.narrator.currentLanguage,
-      this.narrator.currentTone,
-      this.narrator.currentLanguage
+      language || this.narrator.currentLanguage,
+      tone || this.narrator.currentTone,
+      language || this.narrator.currentLanguage
     );
-
-    const audioBuffer = await this.tts.synthesize(narration, this.narrator.currentLanguage);
-
-    this.broadcast({
-      type: 'narration',
-      data: {
-        text: narration,
-        language: this.narrator.currentLanguage,
-        tone: this.narrator.currentTone,
-        persona: getPersona(this.narrator.currentLanguage),
-        audio: audioBuffer ? audioBuffer.toString('base64') : null,
-        timestamp: new Date(),
-      },
-    });
   }
 
   _handleSetPersona(clientId, msg) {
