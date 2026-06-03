@@ -130,8 +130,8 @@ class SandboxManager extends EventEmitter {
     } catch (err) {
       console.error('[Sandbox] Cleanup failed, destroying container:', err.message);
       try { await session.container.remove({ force: true }); } catch (_) {}
-      // Replenish pool asynchronously
-      this._createContainer().then(c => c.start()).then(c => this.available.push(c)).catch(() => {});
+      // Replenish pool asynchronously — capture container ref before start() so it isn't lost
+      this._createContainer().then(c => c.start().then(() => this.available.push(c))).catch(() => {});
     }
   }
 

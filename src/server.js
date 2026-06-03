@@ -65,7 +65,7 @@ app.use('/api', authMiddleware);
 const narrator = new Narrator();
 const tts = new TTSEngine();
 const fileSystem = new FileSystemManager(WORKSPACE_ROOT);
-const terminalManager = new TerminalManager();
+const terminalManager = new TerminalManager(WORKSPACE_ROOT);
 const gitManager = new GitManager(WORKSPACE_ROOT);
 const analytics = new AnalyticsService();
 const clawbotService = new ClawbotService();

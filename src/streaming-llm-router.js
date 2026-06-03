@@ -40,6 +40,9 @@ class StreamingLLMRouter {
   }
 
   async *_streamClaude(prompt, systemPrompt) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30_000);
+
     const params = {
       model: process.env.CLAUDE_MODEL || 'claude-3-5-sonnet-20241022',
       max_tokens: 300,
@@ -48,11 +51,15 @@ class StreamingLLMRouter {
     };
     if (systemPrompt) params.system = systemPrompt;
 
-    const response = await this._getAnthropic().messages.create(params);
-    for await (const event of response) {
-      if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
-        yield event.delta.text;
+    try {
+      const response = await this._getAnthropic().messages.create(params, { signal: controller.signal });
+      for await (const event of response) {
+        if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
+          yield event.delta.text;
+        }
       }
+    } finally {
+      clearTimeout(timeout);
     }
   }
 

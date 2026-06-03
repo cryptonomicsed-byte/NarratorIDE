@@ -6,29 +6,53 @@
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const os = require('os');
+const path = require('path');
+
+// Env vars to scrub from spawned shell environments so secrets don't leak to users
+const SECRET_ENV_KEYS = /^(ANTHROPIC_API_KEY|ELEVENLABS_API_KEY|OPENAI_API_KEY|APP_API_KEY|REDIS_URL|DATABASE_URL|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)/i;
+
+const MAX_SESSIONS = parseInt(process.env.TERMINAL_MAX_SESSIONS || '10', 10);
 
 class TerminalManager extends EventEmitter {
-  constructor() {
+  constructor(workspaceRoot) {
     super();
+    this.workspaceRoot = workspaceRoot || process.cwd();
     /** @type {Map<string, {process: ChildProcess, sessionId: string, cwd: string, cols: number, rows: number, createdAt: Date}>} */
     this.sessions = new Map();
   }
 
-  /**
-   * Create a new terminal session
-   * @param {string} sessionId
-   * @param {object} [options]
-   * @param {string} [options.cwd]
-   * @param {number} [options.cols=80]
-   * @param {number} [options.rows=24]
-   * @returns {{sessionId: string, cwd: string, createdAt: Date}}
-   */
+  _safeCwd(requested) {
+    if (!requested) return this.workspaceRoot;
+    const resolved = path.resolve(this.workspaceRoot, requested);
+    const root = this.workspaceRoot.endsWith(path.sep)
+      ? this.workspaceRoot
+      : this.workspaceRoot + path.sep;
+    if (resolved !== this.workspaceRoot && !resolved.startsWith(root)) {
+      return this.workspaceRoot;
+    }
+    return resolved;
+  }
+
+  _safeEnv(cols, rows) {
+    const env = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!SECRET_ENV_KEYS.test(k)) env[k] = v;
+    }
+    env.COLUMNS = String(cols);
+    env.LINES = String(rows);
+    return env;
+  }
+
   createSession(sessionId, options = {}) {
     if (this.sessions.has(sessionId)) {
       return { sessionId, cwd: this.sessions.get(sessionId).cwd, createdAt: this.sessions.get(sessionId).createdAt };
     }
 
-    const cwd = options.cwd || process.cwd();
+    if (this.sessions.size >= MAX_SESSIONS) {
+      throw new Error(`Terminal session limit (${MAX_SESSIONS}) reached`);
+    }
+
+    const cwd = this._safeCwd(options.cwd);
     const cols = options.cols || 80;
     const rows = options.rows || 24;
 
@@ -37,7 +61,7 @@ class TerminalManager extends EventEmitter {
 
     const proc = spawn(shell, shellArgs, {
       cwd,
-      env: { ...process.env, COLUMNS: String(cols), LINES: String(rows) },
+      env: this._safeEnv(cols, rows),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 

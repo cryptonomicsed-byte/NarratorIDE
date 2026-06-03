@@ -3,9 +3,9 @@
  * Provides git status and diff information for narration
  */
 
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const util = require('util');
-const execAsync = util.promisify(exec);
+const execFileAsync = util.promisify(execFile);
 const path = require('path');
 
 class GitManager {
@@ -18,57 +18,43 @@ class GitManager {
    */
   async isRepo() {
     try {
-      await execAsync('git rev-parse --is-inside-work-tree', { cwd: this.workspaceRoot });
+      await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: this.workspaceRoot });
       return true;
     } catch {
       return false;
     }
   }
 
-  /**
-   * Get the current branch name
-   */
   async getBranch() {
     try {
-      const { stdout } = await execAsync('git rev-parse --abbrev-ref HEAD', { cwd: this.workspaceRoot });
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: this.workspaceRoot });
       return stdout.trim();
     } catch {
       return null;
     }
   }
 
-  /**
-   * Get git status
-   */
   async getStatus() {
     try {
-      const { stdout } = await execAsync('git status --short', { cwd: this.workspaceRoot });
+      const { stdout } = await execFileAsync('git', ['status', '--short'], { cwd: this.workspaceRoot });
       return stdout.trim().split('\n').filter(line => line.length > 0);
     } catch {
       return [];
     }
   }
 
-  /**
-   * Get diff for a specific file
-   * @param {string} relativePath
-   */
   async getDiff(relativePath) {
     try {
-      const { stdout } = await execAsync(`git diff --unified=0 "${relativePath}"`, { cwd: this.workspaceRoot });
+      const { stdout } = await execFileAsync('git', ['diff', '--unified=0', '--', relativePath], { cwd: this.workspaceRoot });
       return stdout.trim();
     } catch {
       return null;
     }
   }
 
-  /**
-   * Get staged diff for a specific file
-   * @param {string} relativePath
-   */
   async getStagedDiff(relativePath) {
     try {
-      const { stdout } = await execAsync(`git diff --cached --unified=0 "${relativePath}"`, { cwd: this.workspaceRoot });
+      const { stdout } = await execFileAsync('git', ['diff', '--cached', '--unified=0', '--', relativePath], { cwd: this.workspaceRoot });
       return stdout.trim();
     } catch {
       return null;

@@ -49,7 +49,11 @@ class FileSystemManager extends EventEmitter {
    */
   _resolve(relativePath) {
     const resolved = path.resolve(this.workspaceRoot, relativePath || '.');
-    if (!resolved.startsWith(this.workspaceRoot)) {
+    // Append sep so /workspace doesn't match /workspace-evil (prefix-collision attack)
+    const root = this.workspaceRoot.endsWith(path.sep)
+      ? this.workspaceRoot
+      : this.workspaceRoot + path.sep;
+    if (resolved !== this.workspaceRoot && !resolved.startsWith(root)) {
       throw new Error('Access denied: path is outside workspace root');
     }
     return resolved;
