@@ -1,156 +1,159 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
-import Editor, { type OnMount } from '@monaco-editor/react';
-import {
-  Activity, ChevronRight, Code2, Command, Cpu, Maximize2,
-  Mic, MicOff, RefreshCw, Sparkles, Terminal,
-  Volume2, VolumeX, Zap,
-} from 'lucide-react';
-import { clsx } from 'clsx';
-import { twMerge } from 'tailwind-merge';
-import { TerminalPanel } from './components/TerminalPanel';
-import { StatusBadge } from './components/StatusBadge';
-import type { NarratorStatus, WsMessage } from './types';
+import { useEffect, useRef, useState, useCallback } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import Editor from '@monaco-editor/react';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { Activity, Terminal as TerminalIcon, Cpu, Mic, Sparkles, Zap, RefreshCw, FolderOpen } from 'lucide-react';
+import '@xterm/xterm/css/xterm.css';
 
-// ─── Utilities ────────────────────────────────────────────────────────────────
-
-function cn(...inputs: Parameters<typeof clsx>) {
-  return twMerge(clsx(inputs));
-}
-
-// ─── Audio Queue (Web Audio API) ─────────────────────────────────────────────
-
-class AudioQueue {
-  private ctx: AudioContext | null = null;
-  private chain: Promise<void> = Promise.resolve();
-  private gainNode: GainNode | null = null;
-  volume = 1.0;
-
-  private getCtx(): AudioContext {
-    if (!this.ctx || this.ctx.state === 'closed') {
-      this.ctx = new AudioContext();
-      this.gainNode = this.ctx.createGain();
-      this.gainNode.connect(this.ctx.destination);
-    }
-    return this.ctx;
-  }
-
-  enqueue(base64: string) {
-    this.chain = this.chain.then(() => this._play(base64)).catch(() => {});
-  }
-
-  private async _play(base64: string): Promise<void> {
-    try {
-      const ctx = this.getCtx();
-      if (ctx.state === 'suspended') await ctx.resume();
-
-      const binary = atob(base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-
-      const buffer = await ctx.decodeAudioData(bytes.buffer);
-      return new Promise<void>((resolve) => {
-        const src = ctx.createBufferSource();
-        src.buffer = buffer;
-        src.connect(this.gainNode ?? ctx.destination);
-        src.onended = () => resolve();
-        src.start();
-      });
-    } catch {
-      // Swallow decode errors — bad chunk doesn't halt queue
-    }
-  }
-
-  setVolume(v: number) {
-    this.volume = Math.max(0, Math.min(1, v));
-    if (this.gainNode) this.gainNode.gain.value = this.volume;
-  }
-
-  stop() {
-    this.chain = Promise.resolve();
-    if (this.ctx) {
-      this.ctx.close().catch(() => {});
-      this.ctx = null;
-      this.gainNode = null;
-    }
-  }
-}
-
-// ─── Device Features Hook ─────────────────────────────────────────────────────
-
+// ═══════════════════════════════════════════════════════════════════
+// HARDWARE & UNDER-THE-RADAR APIS
+// ═══════════════════════════════════════════════════════════════════
 function useDeviceFeatures() {
-  const wakeLock = useRef<WakeLockSentinel | null>(null);
+  const wakeLockRef = useRef<WakeLockSentinel | null>(null);
 
   const requestWakeLock = useCallback(async () => {
-    try {
-      if ('wakeLock' in navigator) {
-        wakeLock.current = await (navigator as Navigator & { wakeLock: { request(t: string): Promise<WakeLockSentinel> } }).wakeLock.request('screen');
-      }
-    } catch { /* ignore */ }
+    if ('wakeLock' in navigator) {
+      try {
+        wakeLockRef.current = await (navigator as Navigator & { wakeLock: { request(t: string): Promise<WakeLockSentinel> } }).wakeLock.request('screen');
+      } catch (_err) { /* Browser may block or not support */ }
+    }
   }, []);
 
   const releaseWakeLock = useCallback(async () => {
-    if (wakeLock.current) {
-      await wakeLock.current.release().catch(() => {});
-      wakeLock.current = null;
+    if (wakeLockRef.current) {
+      await wakeLockRef.current.release();
+      wakeLockRef.current = null;
     }
   }, []);
 
-  const triggerHaptic = useCallback((pattern: number | number[] = 50) => {
+  const triggerHaptic = useCallback((pattern: number | number[] = 10) => {
     if ('vibrate' in navigator) navigator.vibrate(pattern);
   }, []);
 
-  const openLocalDirectory = useCallback(async (): Promise<FileSystemDirectoryHandle | null> => {
-    try {
-      if ('showDirectoryPicker' in window) {
+  const openLocalDirectory = useCallback(async () => {
+    if ('showDirectoryPicker' in window) {
+      try {
         return await (window as Window & { showDirectoryPicker(): Promise<FileSystemDirectoryHandle> }).showDirectoryPicker();
+      } catch (_err) {
+        return null;
       }
-    } catch { /* user cancelled or API unavailable */ }
+    }
     return null;
   }, []);
+
+  useEffect(() => {
+    const handleVisibility = async () => {
+      if (document.visibilityState === 'visible' && !wakeLockRef.current) {
+        await requestWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      releaseWakeLock();
+    };
+  }, [requestWakeLock, releaseWakeLock]);
 
   return { requestWakeLock, releaseWakeLock, triggerHaptic, openLocalDirectory };
 }
 
-// ─── NarratorWS Hook ──────────────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════
+// AUDIO QUEUE — Sequential Playback, Zero Overlap
+// ═══════════════════════════════════════════════════════════════════
+class AudioQueue {
+  private queue: ArrayBuffer[] = [];
+  private isPlaying = false;
+  private ctx: AudioContext | null = null;
 
-interface NarratorState {
-  status: NarratorStatus;
-  thinking: string;
-  narrationText: string;
-  currentCode: string;
-  currentLanguage: string;
-  persona: string;
-  tone: string;
-  connected: boolean;
-  reconnecting: boolean;
-  tokens: string[];
-  latency: number | null;
+  init() {
+    if (!this.ctx) {
+      this.ctx = new AudioContext();
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume();
+    }
+  }
+
+  enqueue(base64Audio: string) {
+    try {
+      const binary = atob(base64Audio);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      this.queue.push(bytes.buffer);
+      if (!this.isPlaying) this.processQueue();
+    } catch (e) {
+      console.error('Audio decode error:', e);
+    }
+  }
+
+  private async processQueue() {
+    if (this.queue.length === 0 || !this.ctx) {
+      this.isPlaying = false;
+      return;
+    }
+    this.isPlaying = true;
+    const buffer = this.queue.shift()!;
+    try {
+      const audioBuffer = await this.ctx.decodeAudioData(buffer);
+      const source = this.ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(this.ctx.destination);
+      await new Promise<void>(resolve => {
+        source.onended = () => resolve();
+        source.start(0);
+      });
+    } catch (e) {
+      console.error('Audio playback error:', e);
+    }
+    this.processQueue();
+  }
+
+  clear() {
+    this.queue = [];
+  }
+
+  get isActive() {
+    return this.isPlaying || this.queue.length > 0;
+  }
 }
 
-function useNarratorWS(audioQueue: AudioQueue) {
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pingTimer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastPingSent = useRef<number | null>(null);
+// ═══════════════════════════════════════════════════════════════════
+// WEBSOCKET HOOK — Real Backend Connection
+// ═══════════════════════════════════════════════════════════════════
+interface WSState {
+  status: 'disconnected' | 'connecting' | 'connected' | 'thinking' | 'coding' | 'narrating' | 'error';
+  thinkingText: string;
+  narrationText: string;
+  codeText: string;
+  error: string | null;
+  connected: boolean;
+}
 
-  const [state, setState] = useState<NarratorState>({
-    status: 'idle',
-    thinking: '',
+function useNarratorWS() {
+  const wsRef = useRef<WebSocket | null>(null);
+  const audioQueueRef = useRef(new AudioQueue());
+  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const [state, setState] = useState<WSState>({
+    status: 'disconnected',
+    thinkingText: '',
     narrationText: '',
-    currentCode: '',
-    currentLanguage: 'javascript',
-    persona: 'default',
-    tone: 'casual',
+    codeText: '',
+    error: null,
     connected: false,
-    reconnecting: false,
-    tokens: [],
-    latency: null,
   });
 
-  const sendRef = useRef<(msg: object) => void>(() => {});
-
   const connect = useCallback(() => {
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+    setState(prev => ({ ...prev, status: 'connecting', error: null }));
+
     const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/narrate`;
 
     try {
@@ -158,703 +161,492 @@ function useNarratorWS(audioQueue: AudioQueue) {
       wsRef.current = ws;
 
       ws.onopen = () => {
-        setState(s => ({ ...s, connected: true, reconnecting: false }));
-        // Clear any previous interval before creating a new one to prevent accumulation
-        if (pingTimer.current) clearInterval(pingTimer.current);
-        pingTimer.current = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            lastPingSent.current = Date.now();
-            ws.send(JSON.stringify({ type: 'ping' }));
-          }
+        setState(prev => ({ ...prev, status: 'connected', connected: true, error: null }));
+        audioQueueRef.current.init();
+        // Clear old ping timer before starting a new one
+        if (pingTimerRef.current) clearInterval(pingTimerRef.current);
+        pingTimerRef.current = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' }));
         }, 15_000);
       };
 
-      ws.onmessage = (ev) => {
-        let msg: WsMessage;
-        try { msg = JSON.parse(ev.data as string); }
-        catch { return; }
-        handleMessage(msg);
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data as string);
+          setState(prev => {
+            switch (msg.type) {
+              case 'pong':
+                return prev;
+              case 'state':
+              case 'status':
+                return {
+                  ...prev,
+                  status: msg.data?.status === 'thinking' ? 'thinking' :
+                          msg.data?.status === 'coding'   ? 'coding'   :
+                          'connected',
+                };
+              case 'thinking':
+                return {
+                  ...prev,
+                  thinkingText: prev.thinkingText + (msg.data?.content ?? msg.content ?? msg.text ?? ''),
+                  status: 'thinking',
+                };
+              case 'narration-token':
+                return {
+                  ...prev,
+                  narrationText: (prev.narrationText + (msg.content ?? '')).slice(-10_000),
+                  status: 'narrating',
+                };
+              case 'narration':
+                if (msg.data?.audio) audioQueueRef.current.enqueue(msg.data.audio);
+                return {
+                  ...prev,
+                  narrationText: (prev.narrationText + (msg.data?.text ?? msg.text ?? '')).slice(-10_000),
+                  status: 'narrating',
+                };
+              case 'narration_audio':
+                if (typeof msg.data === 'string') audioQueueRef.current.enqueue(msg.data);
+                return prev;
+              case 'code':
+                return {
+                  ...prev,
+                  codeText: prev.codeText + (msg.data?.content ?? msg.text ?? ''),
+                  status: 'coding',
+                };
+              case 'done':
+              case 'complete':
+                return {
+                  ...prev,
+                  status: prev.connected ? 'connected' : 'disconnected',
+                  thinkingText: '',
+                  narrationText: '',
+                };
+              case 'error':
+                return { ...prev, error: msg.error ?? 'Unknown error', status: 'error' };
+              default:
+                return prev;
+            }
+          });
+        } catch (_err) {
+          // Ignore malformed frames
+        }
       };
 
       ws.onclose = () => {
-        setState(s => ({ ...s, connected: false, status: 'idle' }));
-        if (pingTimer.current) clearInterval(pingTimer.current);
-        reconnectTimer.current = setTimeout(connect, 2000);
-        setState(s => ({ ...s, reconnecting: true }));
+        if (pingTimerRef.current) clearInterval(pingTimerRef.current);
+        setState(prev => ({ ...prev, status: 'disconnected', connected: false }));
+        reconnectTimeoutRef.current = setTimeout(connect, 2000);
       };
 
-      ws.onerror = () => ws.close();
-
-      sendRef.current = (msg: object) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+      ws.onerror = () => {
+        setState(prev => ({ ...prev, status: 'error', error: 'Connection failed' }));
+        ws.close();
       };
-    } catch { /* ignore */ }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleMessage = (msg: WsMessage) => {
-    switch (msg.type) {
-      case 'pong':
-        if (lastPingSent.current) {
-          setState(s => ({ ...s, latency: Date.now() - lastPingSent.current! }));
-          lastPingSent.current = null;
-        }
-        break;
-
-      case 'state':
-      case 'status':
-        setState(s => ({
-          ...s,
-          status: (msg.data?.status as NarratorStatus) ?? s.status,
-          persona: msg.data?.persona ?? s.persona,
-          tone: msg.data?.tone ?? s.tone,
-          currentLanguage: msg.data?.language ?? s.currentLanguage,
-        }));
-        break;
-
-      case 'thinking':
-        setState(s => ({
-          ...s,
-          status: 'thinking',
-          thinking: s.thinking + (msg.data?.content ?? msg.content ?? ''),
-        }));
-        break;
-
-      case 'narration-token':
-        setState(s => ({
-          ...s,
-          status: 'narrating',
-          tokens: [...s.tokens.slice(-200), msg.content ?? ''],
-          // Cap narrationText at ~10 KB to prevent unbounded growth in long sessions
-          narrationText: (s.narrationText + (msg.content ?? '')).slice(-10_000),
-        }));
-        break;
-
-      case 'narration':
-        setState(s => ({
-          ...s,
-          status: 'narrating',
-          narrationText: msg.data?.text ?? s.narrationText,
-          persona: msg.data?.persona ?? s.persona,
-          tone: msg.data?.tone ?? s.tone,
-        }));
-        if (msg.data?.audio) audioQueue.enqueue(msg.data.audio);
-        break;
-
-      case 'narration_audio':
-        if (typeof msg.data === 'string') audioQueue.enqueue(msg.data);
-        break;
-
-      case 'code':
-        setState(s => ({
-          ...s,
-          currentCode: (typeof msg.data?.content === 'string' ? msg.data.content : s.currentCode),
-          currentLanguage: msg.data?.language ?? s.currentLanguage,
-          status: 'coding',
-        }));
-        break;
-
-      case 'done':
-      case 'complete':
-        setState(s => ({ ...s, status: 'idle', thinking: '', tokens: [], narrationText: '' }));
-        break;
-
-      case 'error':
-        setState(s => ({ ...s, status: 'error' }));
-        break;
+    } catch (_err) {
+      setState(prev => ({ ...prev, status: 'error', error: 'Failed to create connection' }));
+      reconnectTimeoutRef.current = setTimeout(connect, 2000);
     }
-  };
+  }, []);
 
   useEffect(() => {
     connect();
     return () => {
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
-      if (pingTimer.current) clearInterval(pingTimer.current);
+      if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+      if (pingTimerRef.current) clearInterval(pingTimerRef.current);
       wsRef.current?.close();
     };
   }, [connect]);
 
-  const sendCodeChange = useCallback((code: string, language: string, previousCode: string) => {
-    sendRef.current({
-      type: 'code-change',
-      code,
-      language,
-      previousCode,
-      filename: `untitled.${language === 'javascript' ? 'js' : language}`,
+  const sendMessage = useCallback((payload: object) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const triggerNarration = useCallback((prompt: string, persona?: string, tone?: string) => {
+    sendMessage({
+      type: 'vibe',
+      prompt,
+      persona: persona || 'rust',
+      tone: tone || 'casual',
     });
+  }, [sendMessage]);
+
+  const clearSession = useCallback(() => {
+    audioQueueRef.current.clear();
+    setState(prev => ({
+      ...prev,
+      thinkingText: '',
+      narrationText: '',
+      codeText: '',
+      status: prev.connected ? 'connected' : 'disconnected',
+      error: null,
+    }));
   }, []);
 
-  const sendPrompt = useCallback((prompt: string) => {
-    sendRef.current({ type: 'vibe', prompt });
-    setState(s => ({ ...s, status: 'thinking', thinking: '', narrationText: '', tokens: [] }));
-  }, []);
-
-  return { state, sendCodeChange, sendPrompt };
+  return { state, sendMessage, triggerNarration, clearSession };
 }
 
-// ─── Main App ─────────────────────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════
+// TERMINAL COMPONENT — Docker Sandbox Ready
+// ═══════════════════════════════════════════════════════════════════
+function TerminalPanel() {
+  const termRef = useRef<HTMLDivElement>(null);
 
-const INITIAL_CODE = `// Welcome to NarratorIDE
-// Start coding and AI will narrate your changes in real-time.
-
-function fibonacci(n) {
-  if (n <= 1) return n;
-  return fibonacci(n - 1) + fibonacci(n - 2);
-}
-
-// Generate the sequence
-const seq = Array.from({ length: 10 }, (_, i) => fibonacci(i));
-console.log('Fibonacci:', seq);
-`;
-
-export default function App() {
-  const audioQueue = useRef(new AudioQueue()).current;
-  const { state, sendCodeChange, sendPrompt } = useNarratorWS(audioQueue);
-  const { requestWakeLock, releaseWakeLock, triggerHaptic } = useDeviceFeatures();
-
-  const [muted, setMuted] = useState(false);
-  const [prompt, setPrompt] = useState('');
-  const [editorCode, setEditorCode] = useState(INITIAL_CODE);
-  const [editorLanguage, setEditorLanguage] = useState('javascript');
-  const [activePanel, setActivePanel] = useState<'narration' | 'terminal'>('narration');
-  const [terminalOpen, setTerminalOpen] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
-
-  const prevCodeRef = useRef(INITIAL_CODE);
-  const changeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const narrationScrollRef = useRef<HTMLDivElement>(null);
-  const promptInputRef = useRef<HTMLInputElement>(null);
-
-  // Wake lock while narrating
   useEffect(() => {
-    if (state.status === 'narrating' || state.status === 'thinking') {
-      requestWakeLock();
-    } else {
-      releaseWakeLock();
-    }
-  }, [state.status, requestWakeLock, releaseWakeLock]);
-
-  // Auto-scroll narration
-  useEffect(() => {
-    if (narrationScrollRef.current) {
-      narrationScrollRef.current.scrollTop = narrationScrollRef.current.scrollHeight;
-    }
-  }, [state.narrationText, state.tokens]);
-
-  // Mute/unmute audio
-  useEffect(() => {
-    if (muted) audioQueue.stop();
-    audioQueue.setVolume(muted ? 0 : 1);
-  }, [muted, audioQueue]);
-
-  const handleEditorMount: OnMount = (_editor, monaco) => {
-    monaco.editor.defineTheme('narrator-dark', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: 'comment', foreground: '4a5568', fontStyle: 'italic' },
-        { token: 'keyword', foreground: 'a78bfa' },
-        { token: 'string', foreground: '34d399' },
-        { token: 'number', foreground: 'fb923c' },
-        { token: 'type', foreground: '22d3ee' },
-        { token: 'function', foreground: 'f9a8d4' },
-      ],
-      colors: {
-        'editor.background': '#00000000',
-        'editor.foreground': '#e2e8f0',
-        'editor.lineHighlightBackground': '#ffffff08',
-        'editor.selectionBackground': '#a78bfa33',
-        'editorLineNumber.foreground': '#374151',
-        'editorLineNumber.activeForeground': '#6b7280',
-        'editorCursor.foreground': '#22d3ee',
-        'editorIndentGuide.background': '#1f2937',
-        'editorIndentGuide.activeBackground': '#374151',
-        'editor.inactiveSelectionBackground': '#a78bfa1a',
-        'scrollbar.shadow': '#00000000',
-        'scrollbarSlider.background': '#ffffff10',
-        'scrollbarSlider.hoverBackground': '#ffffff20',
+    if (!termRef.current) return;
+    const term = new Terminal({
+      theme: {
+        background: '#00000000',
+        foreground: '#3fb950',
+        cursor: '#3fb950',
+        selectionBackground: '#264f78',
+        black: '#0c0c0c',
+        red: '#c50f1f',
+        green: '#13a10e',
+        yellow: '#c19c00',
+        blue: '#0037da',
+        magenta: '#881798',
+        cyan: '#3a96dd',
+        white: '#cccccc',
       },
+      fontSize: 13,
+      fontFamily: '"JetBrains Mono", "Cascadia Code", "Fira Code", monospace',
+      cursorBlink: true,
+      cursorStyle: 'bar',
+      scrollback: 5000,
+      allowTransparency: true,
     });
-    monaco.editor.setTheme('narrator-dark');
-  };
 
-  const handleCodeChange = (value: string | undefined) => {
-    const code = value ?? '';
-    setEditorCode(code);
+    const fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(termRef.current);
+    fitAddon.fit();
 
-    if (changeTimer.current) clearTimeout(changeTimer.current);
-    changeTimer.current = setTimeout(() => {
-      if (code !== prevCodeRef.current) {
-        sendCodeChange(code, editorLanguage, prevCodeRef.current);
-        prevCodeRef.current = code;
+    term.writeln('\x1b[1;32m➜\x1b[0m  NarratorIDE Sandbox Terminal');
+    term.writeln('\x1b[90m  Isolated via Docker tmpfs. Network: None.\x1b[0m');
+    term.writeln('');
+    term.write('\x1b[1;32m➜\x1b[0m ');
+
+    // Wire up to /ws/terminal
+    const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/terminal`;
+    let ws: WebSocket | null = null;
+    let destroyed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectWS = () => {
+      if (destroyed) return;
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          ws!.send(JSON.stringify({ type: 'terminal-resize', cols: term.cols, rows: term.rows }));
+        };
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data as string);
+            if (msg.type === 'terminal-output' || msg.type === 'output') term.write(msg.data ?? '');
+          } catch {
+            term.write(ev.data as string);
+          }
+        };
+        ws.onclose = () => {
+          if (!destroyed) reconnectTimer = setTimeout(connectWS, 2000);
+        };
+        ws.onerror = () => ws?.close();
+      } catch { /* ignore */ }
+    };
+
+    connectWS();
+
+    const dataDispose = term.onData((data) => {
+      if (ws?.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'terminal-input', data }));
       }
-    }, 800);
-  };
+    });
 
-  const handlePromptSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!prompt.trim()) return;
-    triggerHaptic(30);
-    sendPrompt(prompt.trim());
-    setPrompt('');
-  };
+    const resizeObserver = new ResizeObserver(() => {
+      try {
+        fitAddon.fit();
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'terminal-resize', cols: term.cols, rows: term.rows }));
+        }
+      } catch { /* ignore */ }
+    });
+    resizeObserver.observe(termRef.current);
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      promptInputRef.current?.focus();
-    }
-  };
-
-  const statusColor = {
-    idle:       'text-gray-500',
-    thinking:   'text-violet-400',
-    narrating:  'text-cyan-400',
-    coding:     'text-emerald-400',
-    error:      'text-rose-400',
-    connecting: 'text-amber-400',
-  }[state.status] ?? 'text-gray-500';
+    return () => {
+      destroyed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      dataDispose.dispose();
+      resizeObserver.disconnect();
+      ws?.close();
+      term.dispose();
+    };
+  }, []);
 
   return (
-    <div
-      className="h-full w-full flex flex-col bg-[#030712] text-white overflow-hidden"
-      style={{ background: 'radial-gradient(ellipse at 20% 0%, #0d1117 0%, #030712 60%)' }}
-      onKeyDown={handleKeyDown}
-      tabIndex={-1}
-    >
-      {/* Ambient background orbs */}
-      <div className="pointer-events-none fixed inset-0 overflow-hidden z-0">
-        <div className="absolute -top-40 -left-40 w-80 h-80 bg-violet-600/10 rounded-full blur-3xl animate-pulse-slow" />
-        <div className="absolute top-1/3 -right-20 w-60 h-60 bg-cyan-500/8 rounded-full blur-3xl animate-pulse-slow" style={{ animationDelay: '1s' }} />
-        <div className="absolute bottom-10 left-1/3 w-40 h-40 bg-emerald-500/6 rounded-full blur-2xl animate-pulse-slow" style={{ animationDelay: '2s' }} />
+    <motion.div layout className="flex flex-col h-full rounded-2xl overflow-hidden border border-white/5 bg-black/40 backdrop-blur-md">
+      <div className="flex items-center gap-2 px-4 py-2.5 bg-white/5 border-b border-white/5">
+        <TerminalIcon className="w-3.5 h-3.5 text-[#3fb950]" />
+        <span className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider">Sandboxed Terminal</span>
       </div>
+      <div ref={termRef} className="flex-1 p-2" />
+    </motion.div>
+  );
+}
 
-      {/* Header */}
-      <header className="relative z-10 flex items-center justify-between px-5 py-3 border-b border-white/5"
-        style={{ background: 'rgba(3,7,18,0.85)', backdropFilter: 'blur(20px)' }}>
+// ═══════════════════════════════════════════════════════════════════
+// STATUS BADGE — Kinetic Typography
+// ═══════════════════════════════════════════════════════════════════
+function StatusBadge({ status }: { status: WSState['status'] }) {
+  const config: Record<WSState['status'], { color: string; label: string; animate: boolean }> = {
+    disconnected: { color: '#8b949e', label: 'Disconnected', animate: false },
+    connecting:   { color: '#d29922', label: 'Connecting',   animate: true  },
+    connected:    { color: '#3fb950', label: 'System Ready', animate: false },
+    thinking:     { color: '#58a6ff', label: 'Analyzing',    animate: true  },
+    coding:       { color: '#a371f7', label: 'Forging Code', animate: true  },
+    narrating:    { color: '#f0883e', label: 'Synthesizing', animate: true  },
+    error:        { color: '#f85149', label: 'Error',        animate: false },
+  };
+  const cfg = config[status];
+
+  return (
+    <motion.div layout className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/5 border border-white/10">
+      <motion.div
+        animate={cfg.animate ? { scale: [1, 1.2, 1], opacity: [1, 0.7, 1] } : {}}
+        transition={{ duration: 1.5, repeat: Infinity }}
+        className="w-2 h-2 rounded-full"
+        style={{ backgroundColor: cfg.color }}
+      />
+      <span className="text-xs font-medium font-mono" style={{ color: cfg.color }}>
+        {cfg.label}
+      </span>
+    </motion.div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// MAIN APP — Fully Wired, Glassmorphic, Production-Ready
+// ═══════════════════════════════════════════════════════════════════
+const PERSONAS = [
+  { id: 'rust',       name: 'Rust',       icon: '🦀', color: '#dea584' },
+  { id: 'go',         name: 'Go',         icon: '🐹', color: '#00add8' },
+  { id: 'python',     name: 'Python',     icon: '🐍', color: '#3776ab' },
+  { id: 'javascript', name: 'JavaScript', icon: '⚡', color: '#f7df1e' },
+  { id: 'typescript', name: 'TypeScript', icon: '🔷', color: '#3178c6' },
+  { id: 'c',          name: 'C',          icon: '🔧', color: '#555555' },
+  { id: 'java',       name: 'Java',       icon: '☕', color: '#b07219' },
+  { id: 'lisp',       name: 'Lisp',       icon: 'λ',  color: '#3fb68b' },
+];
+
+export default function App() {
+  const { state, triggerNarration, clearSession } = useNarratorWS();
+  const { requestWakeLock, triggerHaptic, openLocalDirectory } = useDeviceFeatures();
+  const [prompt, setPrompt] = useState('');
+  const [selectedPersona, setSelectedPersona] = useState('rust');
+  const narrationEndRef = useRef<HTMLDivElement>(null);
+
+  // Suppress unused import lint warning — Activity is kept for future use
+  void Activity;
+
+  useEffect(() => {
+    narrationEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [state.narrationText]);
+
+  const handleGenerate = () => {
+    if (!prompt.trim() || !state.connected) return;
+    requestWakeLock();
+    triggerHaptic([10, 50, 10]);
+    clearSession();
+    triggerNarration(prompt, selectedPersona);
+  };
+
+  const isGenerating = state.status === 'thinking' || state.status === 'coding';
+
+  return (
+    <motion.div layout className="flex flex-col h-screen bg-[#050505] text-[#e2e8f0] font-sans overflow-hidden selection:bg-blue-500/30">
+
+      {/* ═══ HEADER ═══ */}
+      <motion.header layout className="flex items-center justify-between px-5 py-3 bg-white/5 backdrop-blur-xl border-b border-white/10 shrink-0 z-50">
         <div className="flex items-center gap-3">
-          <div className="relative flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-cyan-500/30 to-violet-500/30 border border-white/10 flex items-center justify-center">
-              <Sparkles className="w-4 h-4 text-cyan-400" />
-            </div>
-            <span className="font-semibold text-sm tracking-tight text-gradient">NarratorIDE</span>
-          </div>
-
-          <div className="h-4 w-px bg-white/10" />
-
-          <div className="flex items-center gap-1.5">
-            <motion.div
-              className={cn('w-1.5 h-1.5 rounded-full', state.connected ? 'bg-emerald-400' : 'bg-rose-400')}
-              animate={state.connected ? { scale: [1, 1.3, 1] } : { opacity: [1, 0.4, 1] }}
-              transition={{ repeat: Infinity, duration: state.connected ? 3 : 1 }}
-            />
-            <span className="text-xs text-white/40">
-              {state.connected
-                ? state.latency != null ? `${state.latency}ms` : 'connected'
-                : state.reconnecting ? 'reconnecting…' : 'disconnected'}
-            </span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1">
-          <StatusBadge status={state.status} />
-
-          <div className="h-4 w-px bg-white/10 mx-1" />
-
-          <button
-            onClick={() => { setMuted(m => !m); triggerHaptic(20); }}
-            className="p-1.5 rounded-lg hover:bg-white/5 transition-colors"
-            title={muted ? 'Unmute' : 'Mute'}
-          >
-            {muted
-              ? <VolumeX className="w-4 h-4 text-white/40" />
-              : <Volume2 className={cn('w-4 h-4', statusColor)} />}
-          </button>
-
-          <button
-            onClick={() => setTerminalOpen(t => !t)}
-            className={cn('p-1.5 rounded-lg transition-colors', terminalOpen ? 'bg-white/8 text-emerald-400' : 'hover:bg-white/5 text-white/40')}
-            title="Toggle Terminal"
-          >
-            <Terminal className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={() => setFullscreen(f => !f)}
-            className="p-1.5 rounded-lg hover:bg-white/5 transition-colors text-white/40"
-            title="Fullscreen"
-          >
-            <Maximize2 className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={connect}
-            className="p-1.5 rounded-lg hover:bg-white/5 transition-colors text-white/40"
-            title="Reconnect"
-          >
-            <RefreshCw className={cn('w-4 h-4', state.reconnecting && 'animate-spin')} />
-          </button>
-        </div>
-      </header>
-
-      {/* Prompt bar */}
-      <div className="relative z-10 px-4 py-2 border-b border-white/5"
-        style={{ background: 'rgba(3,7,18,0.6)', backdropFilter: 'blur(20px)' }}>
-        <form onSubmit={handlePromptSubmit} className="flex items-center gap-2">
-          <div className="flex-1 relative flex items-center gap-2 px-3 py-2 rounded-xl border border-white/8 bg-white/4 focus-within:border-cyan-500/40 focus-within:bg-white/6 transition-all">
-            <Command className="w-3.5 h-3.5 text-white/30 flex-shrink-0" />
-            <input
-              ref={promptInputRef}
-              value={prompt}
-              onChange={e => setPrompt(e.target.value)}
-              placeholder="Ask the AI to build something… (⌘K)"
-              className="flex-1 bg-transparent text-sm text-white/80 placeholder:text-white/25 outline-none min-w-0"
-            />
+          <div className="relative p-2 rounded-lg bg-white/5 border border-white/10">
+            <Cpu className="w-5 h-5 text-blue-400" />
             <AnimatePresence>
-              {state.status === 'thinking' && (
+              {state.connected && (
                 <motion.div
-                  initial={{ opacity: 0, scale: 0.8 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.8 }}
-                  className="flex gap-0.5"
-                >
-                  {[0, 0.15, 0.3].map((d, i) => (
-                    <motion.div
-                      key={i}
-                      className="w-1 h-1 rounded-full bg-violet-400"
-                      animate={{ y: [0, -4, 0] }}
-                      transition={{ repeat: Infinity, duration: 0.6, delay: d }}
-                    />
-                  ))}
-                </motion.div>
+                  initial={{ scale: 0 }}
+                  animate={{ scale: 1 }}
+                  exit={{ scale: 0 }}
+                  className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-green-400 rounded-full border-2 border-[#050505]"
+                />
               )}
             </AnimatePresence>
           </div>
-          <motion.button
-            type="submit"
-            whileTap={{ scale: 0.95 }}
-            disabled={!prompt.trim() || !state.connected}
-            className={cn(
-              'px-3 py-2 rounded-xl text-sm font-medium flex items-center gap-1.5 transition-all',
-              prompt.trim() && state.connected
-                ? 'bg-gradient-to-r from-cyan-500/20 to-violet-500/20 border border-cyan-500/30 text-cyan-300 hover:from-cyan-500/30 hover:to-violet-500/30'
-                : 'bg-white/4 border border-white/8 text-white/25 cursor-not-allowed',
-            )}
-          >
-            <Zap className="w-3.5 h-3.5" />
-            Build
-          </motion.button>
-        </form>
-      </div>
-
-      {/* Bento grid */}
-      <div className="relative z-10 flex-1 grid gap-2 p-2 overflow-hidden" style={{
-        gridTemplateColumns: terminalOpen ? '1fr 400px' : '1fr 360px',
-        gridTemplateRows: terminalOpen ? '1fr 220px' : '1fr',
-        transition: 'grid-template-columns 0.3s ease, grid-template-rows 0.3s ease',
-      }}>
-
-        {/* Editor pane */}
-        <motion.div
-          layout
-          className="glass-panel overflow-hidden relative"
-          style={{ gridRow: terminalOpen ? '1 / 3' : '1', gridColumn: '1' }}
-        >
-          {/* Editor toolbar */}
-          <div className="flex items-center justify-between px-3 py-2 border-b border-white/5">
-            <div className="flex items-center gap-2">
-              <Code2 className="w-3.5 h-3.5 text-white/40" />
-              <span className="text-xs text-white/50 font-mono">
-                untitled.{editorLanguage === 'javascript' ? 'js' : editorLanguage}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={editorLanguage}
-                onChange={e => setEditorLanguage(e.target.value)}
-                className="bg-transparent text-xs text-white/40 border border-white/8 rounded-md px-2 py-0.5 outline-none"
-              >
-                {['javascript', 'typescript', 'python', 'rust', 'go', 'java', 'cpp'].map(l => (
-                  <option key={l} value={l}>{l}</option>
-                ))}
-              </select>
-              <AnimatePresence>
-                {(state.status === 'coding') && (
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    className="flex items-center gap-1"
-                  >
-                    <motion.div
-                      className="w-1.5 h-1.5 rounded-full bg-emerald-400"
-                      animate={{ scale: [1, 1.4, 1] }}
-                      transition={{ repeat: Infinity, duration: 0.8 }}
-                    />
-                    <span className="text-xs text-emerald-400/70">streaming</span>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
+          <div>
+            <h1 className="font-bold text-sm tracking-tight text-white">NarratorIDE</h1>
+            <span className="text-[10px] text-gray-500 font-mono">v2.0 · Dual-Stream Engine</span>
           </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <StatusBadge status={state.status} />
+          {state.error && (
+            <span className="text-xs text-[#f85149]">{state.error}</span>
+          )}
+          <button
+            onClick={openLocalDirectory}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-gray-400 hover:text-white transition-all"
+          >
+            <FolderOpen className="w-3.5 h-3.5" /> Open Local
+          </button>
+          <button
+            onClick={clearSession}
+            disabled={!state.connected}
+            className="p-2 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors disabled:opacity-30"
+            title="Clear session"
+          >
+            <RefreshCw className="w-4 h-4" />
+          </button>
+        </div>
+      </motion.header>
+
+      {/* ═══ PROMPT BAR ═══ */}
+      <motion.div layout className="flex items-center gap-3 px-5 py-4 bg-[#0a0a0a] border-b border-white/5 shrink-0">
+        <input
+          type="text"
+          value={prompt}
+          onChange={e => setPrompt(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && handleGenerate()}
+          placeholder="Describe the architecture or feature you want to build…"
+          className="flex-1 px-4 py-2.5 text-sm bg-white/5 border border-white/10 rounded-xl text-white placeholder-gray-500 focus:outline-none focus:border-blue-500/50 focus:ring-2 focus:ring-blue-500/20 transition-all"
+        />
+        <select
+          value={selectedPersona}
+          onChange={e => setSelectedPersona(e.target.value)}
+          className="px-4 py-2.5 text-sm bg-white/5 border border-white/10 rounded-xl text-white focus:outline-none focus:border-blue-500/50 cursor-pointer"
+        >
+          {PERSONAS.map(p => (
+            <option key={p.id} value={p.id} className="bg-[#161b22]">
+              {p.icon} {p.name}
+            </option>
+          ))}
+        </select>
+        <motion.button
+          whileHover={{ scale: 1.02 }}
+          whileTap={{ scale: 0.98 }}
+          onClick={handleGenerate}
+          disabled={!prompt.trim() || !state.connected || isGenerating}
+          className="flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-xl bg-gradient-to-r from-blue-600 to-purple-600 text-white shadow-lg shadow-blue-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+        >
+          <Sparkles className="w-4 h-4" />
+          {state.status === 'thinking' ? 'Thinking…' : state.status === 'coding' ? 'Forging…' : 'Generate'}
+        </motion.button>
+      </motion.div>
+
+      {/* ═══ MAIN WORKSPACE: Bento Grid ═══ */}
+      <div className="flex flex-1 overflow-hidden p-4 gap-4">
+
+        {/* LEFT: Editor + Thinking overlay */}
+        <motion.div layout className="flex flex-col flex-1 min-w-0 rounded-2xl border border-white/10 bg-white/5 backdrop-blur-sm overflow-hidden relative">
+
+          <AnimatePresence>
+            {state.thinkingText && (
+              <motion.div
+                initial={{ opacity: 0, y: -20 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -20 }}
+                className="absolute top-4 left-4 right-4 z-10 p-4 rounded-xl bg-black/60 backdrop-blur-xl border border-blue-500/20 shadow-2xl"
+              >
+                <div className="flex items-center gap-2 mb-2">
+                  <Zap className="w-3.5 h-3.5 text-blue-400 animate-pulse" />
+                  <span className="text-[10px] font-bold text-blue-400 uppercase tracking-widest">
+                    Internal Reasoning
+                  </span>
+                </div>
+                <p className="text-xs text-gray-300 leading-relaxed font-mono max-h-32 overflow-y-auto custom-scrollbar">
+                  {state.thinkingText}
+                  <span className="animate-pulse">▌</span>
+                </p>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           <Editor
-            value={state.status === 'coding' && state.currentCode ? state.currentCode : editorCode}
-            language={editorLanguage}
-            onChange={handleCodeChange}
-            onMount={handleEditorMount}
+            height="100%"
+            defaultLanguage={selectedPersona === 'lisp' ? 'scheme' : selectedPersona}
+            theme="vs-dark"
+            value={state.codeText || '// Describe what you want to build above and click Generate\n'}
             options={{
               minimap: { enabled: false },
-              fontSize: 13,
-              lineHeight: 22,
-              fontFamily: '"JetBrains Mono", "Fira Code", monospace',
+              fontSize: 14,
+              fontFamily: '"JetBrains Mono", monospace',
               fontLigatures: true,
-              padding: { top: 12, bottom: 12 },
+              lineNumbers: 'on',
               scrollBeyondLastLine: false,
+              readOnly: state.status === 'coding',
+              automaticLayout: true,
+              padding: { top: state.thinkingText ? 160 : 16 },
+              renderLineHighlight: 'all',
+              matchBrackets: 'always',
               smoothScrolling: true,
-              cursorBlinking: 'phase',
-              cursorSmoothCaretAnimation: 'on',
-              renderLineHighlight: 'gutter',
-              occurrencesHighlight: 'off',
-              hideCursorInOverviewRuler: true,
-              overviewRulerBorder: false,
-              scrollbar: {
-                verticalScrollbarSize: 4,
-                horizontalScrollbarSize: 4,
-              },
-              wordWrap: 'on',
+              cursorBlinking: 'smooth',
             }}
-            theme="narrator-dark"
-            className="h-full"
           />
         </motion.div>
 
-        {/* Right panel (narration + thinking) */}
-        <motion.div
-          layout
-          className="glass-panel overflow-hidden flex flex-col"
-          style={{ gridRow: '1', gridColumn: '2' }}
-        >
-          {/* Panel tabs */}
-          <div className="flex items-center gap-1 px-3 pt-2 pb-0 border-b border-white/5">
-            {(['narration', 'terminal'] as const).map(tab => (
-              <button
-                key={tab}
-                onClick={() => setActivePanel(tab)}
-                className={cn(
-                  'text-xs px-3 py-1.5 rounded-t-lg transition-colors capitalize',
-                  activePanel === tab
-                    ? 'text-white/80 border-b-2 border-cyan-500/60'
-                    : 'text-white/30 hover:text-white/50',
-                )}
-              >
-                {tab === 'narration' ? <span className="flex items-center gap-1"><Mic className="w-3 h-3" />Narration</span> : <span className="flex items-center gap-1"><Terminal className="w-3 h-3" />Terminal</span>}
-              </button>
-            ))}
-            <div className="flex-1" />
-            <span className="text-xs text-white/20 font-mono capitalize">{state.persona}</span>
-          </div>
+        {/* RIGHT: Narration + Terminal */}
+        <motion.div layout className="flex flex-col w-[400px] shrink-0 gap-4">
 
-          <div className="flex-1 overflow-hidden">
-            <AnimatePresence mode="wait">
-              {activePanel === 'narration' ? (
-                <motion.div
-                  key="narration"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="h-full flex flex-col"
-                >
-                  {/* Thinking section */}
-                  <AnimatePresence>
-                    {state.status === 'thinking' && state.thinking && (
-                      <motion.div
-                        initial={{ height: 0, opacity: 0 }}
-                        animate={{ height: 'auto', opacity: 1 }}
-                        exit={{ height: 0, opacity: 0 }}
-                        className="overflow-hidden border-b border-white/5"
-                      >
-                        <div className="px-4 py-3">
-                          <div className="flex items-center gap-1.5 mb-2">
-                            <Cpu className="w-3 h-3 text-violet-400" />
-                            <span className="text-xs text-violet-400/70 font-medium">Thinking</span>
-                          </div>
-                          <p className="text-xs text-white/30 leading-relaxed font-mono max-h-20 overflow-y-auto custom-scrollbar shimmer-text">
-                            {state.thinking.slice(-400)}
-                          </p>
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-
-                  {/* Narration stream */}
-                  <div
-                    ref={narrationScrollRef}
-                    className="flex-1 px-4 py-3 overflow-y-auto custom-scrollbar space-y-1"
-                  >
-                    <AnimatePresence>
-                      {state.narrationText ? (
-                        <motion.div
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          className="space-y-3"
-                        >
-                          <div className="flex items-start gap-2">
-                            <div className={cn('mt-0.5 w-5 h-5 rounded-full flex items-center justify-center flex-shrink-0',
-                              state.status === 'narrating' ? 'bg-cyan-500/20' : 'bg-white/5')}>
-                              {state.status === 'narrating'
-                                ? <Mic className="w-2.5 h-2.5 text-cyan-400" />
-                                : <MicOff className="w-2.5 h-2.5 text-white/30" />}
-                            </div>
-                            <p className="text-sm text-white/75 leading-relaxed">
-                              {state.narrationText}
-                              {state.status === 'narrating' && (
-                                <motion.span
-                                  className="inline-block w-0.5 h-4 bg-cyan-400 ml-0.5 align-middle"
-                                  animate={{ opacity: [1, 0] }}
-                                  transition={{ repeat: Infinity, duration: 0.7 }}
-                                />
-                              )}
-                            </p>
-                          </div>
-
-                          {/* Token stream visualization */}
-                          <AnimatePresence>
-                            {state.status === 'narrating' && state.tokens.length > 0 && (
-                              <motion.div
-                                initial={{ opacity: 0, height: 0 }}
-                                animate={{ opacity: 1, height: 'auto' }}
-                                exit={{ opacity: 0, height: 0 }}
-                                className="flex flex-wrap gap-1 pt-2"
-                              >
-                                {state.tokens.slice(-20).map((t, i) => (
-                                  <motion.span
-                                    key={`${i}-${t}`}
-                                    initial={{ opacity: 0, scale: 0.8 }}
-                                    animate={{ opacity: 1 - (i / 20) * 0.6, scale: 1 }}
-                                    className="text-xs text-cyan-400/50 font-mono"
-                                  >
-                                    {t}
-                                  </motion.span>
-                                ))}
-                              </motion.div>
-                            )}
-                          </AnimatePresence>
-                        </motion.div>
-                      ) : (
-                        <motion.div
-                          key="empty"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          className="flex flex-col items-center justify-center h-full gap-3 py-8"
-                        >
-                          <div className="w-12 h-12 rounded-2xl bg-white/4 border border-white/8 flex items-center justify-center">
-                            <Activity className="w-5 h-5 text-white/20" />
-                          </div>
-                          <div className="text-center">
-                            <p className="text-xs text-white/25">Start coding for narration</p>
-                            <p className="text-xs text-white/15 mt-0.5">or use the prompt bar above</p>
-                          </div>
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
-                  </div>
-
-                  {/* Tone/persona footer */}
-                  <div className="px-4 py-2 border-t border-white/5 flex items-center gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <ChevronRight className="w-3 h-3 text-white/20" />
-                      <span className="text-xs text-white/30 capitalize">{state.tone}</span>
-                    </div>
-                    <div className="h-3 w-px bg-white/10" />
-                    <span className="text-xs text-white/20 capitalize">{state.currentLanguage}</span>
-                    <div className="flex-1" />
-                    {state.status !== 'idle' && (
-                      <motion.div
-                        className="flex items-center gap-1"
-                        initial={{ opacity: 0 }}
-                        animate={{ opacity: 1 }}
-                      >
-                        <div className={cn('w-1 h-1 rounded-full', statusColor.replace('text-', 'bg-'))} />
-                        <span className={cn('text-xs capitalize', statusColor)}>{state.status}</span>
-                      </motion.div>
-                    )}
-                  </div>
-                </motion.div>
-              ) : (
-                <motion.div
-                  key="terminal-panel"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="h-full"
-                >
-                  <TerminalPanel wsUrl={`${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/terminal`} />
-                </motion.div>
+          {/* Narration Panel */}
+          <motion.div layout className="flex flex-col flex-1 rounded-2xl border border-white/10 bg-white/5 backdrop-blur-sm overflow-hidden">
+            <div className="flex items-center gap-2 px-4 py-3 bg-white/5 border-b border-white/10">
+              <Mic className="w-4 h-4 text-orange-400" />
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">
+                Live Narration
+              </span>
+              {state.status === 'narrating' && (
+                <div className="flex gap-1 ml-auto items-end h-4">
+                  {[1, 2, 3, 4].map(i => (
+                    <motion.div
+                      key={i}
+                      animate={{ height: [4, 16, 8, 20, 4] }}
+                      transition={{ repeat: Infinity, duration: 0.8, delay: i * 0.1 }}
+                      className="w-1 bg-orange-400 rounded-full"
+                    />
+                  ))}
+                </div>
               )}
-            </AnimatePresence>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 font-mono text-sm leading-relaxed text-gray-300 custom-scrollbar">
+              {state.narrationText ? (
+                <div className="space-y-3">
+                  {state.narrationText.split('\n').filter(Boolean).map((paragraph, i) => (
+                    <motion.p
+                      key={i}
+                      initial={{ opacity: 0, x: -10 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      transition={{ delay: Math.min(i * 0.05, 0.3) }}
+                      className="text-gray-200"
+                    >
+                      {paragraph}
+                    </motion.p>
+                  ))}
+                  <div ref={narrationEndRef} />
+                </div>
+              ) : (
+                <p className="text-gray-600 italic text-sm">
+                  Narration will stream here in real-time as the AI codes…
+                </p>
+              )}
+            </div>
+          </motion.div>
+
+          {/* Terminal Panel */}
+          <div className="h-[250px] shrink-0">
+            <TerminalPanel />
           </div>
         </motion.div>
-
-        {/* Bottom terminal (docked) */}
-        <AnimatePresence>
-          {terminalOpen && (
-            <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: 'auto', opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              className="glass-panel overflow-hidden"
-              style={{ gridRow: '2', gridColumn: '1' }}
-            >
-              <div className="flex items-center gap-2 px-3 py-1.5 border-b border-white/5">
-                <Terminal className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="text-xs text-white/40">Terminal</span>
-                <div className="flex-1" />
-                <button
-                  onClick={() => setTerminalOpen(false)}
-                  className="text-xs text-white/20 hover:text-white/40 transition-colors"
-                >
-                  ✕
-                </button>
-              </div>
-              <TerminalPanel
-                wsUrl={`${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/terminal`}
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
       </div>
-
-      {/* Fullscreen overlay (command palette placeholder) */}
-      <AnimatePresence>
-        {fullscreen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-start justify-center pt-24"
-            style={{ background: 'rgba(3,7,18,0.8)', backdropFilter: 'blur(20px)' }}
-            onClick={() => setFullscreen(false)}
-          >
-            <motion.div
-              initial={{ y: -20, scale: 0.95 }}
-              animate={{ y: 0, scale: 1 }}
-              exit={{ y: -20, scale: 0.95 }}
-              className="glass-panel w-full max-w-lg p-4"
-              onClick={e => e.stopPropagation()}
-            >
-              <p className="text-sm text-white/40 text-center py-4">
-                Command palette coming soon. Press <kbd className="px-1.5 py-0.5 bg-white/8 border border-white/12 rounded text-xs">Esc</kbd> to close.
-              </p>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
+    </motion.div>
   );
-
-  // Reconnect helper accessible from JSX (declared inside component)
-  function connect() {
-    // Trigger reconnect by resetting the WS — handled by the hook's reconnect
-    window.dispatchEvent(new CustomEvent('narrator-reconnect'));
-  }
 }
