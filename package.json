@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
+    "build:ui": "cd web/app && npm install && npm run build",
     "test": "node test-llm-mock.js",
     "test:mock": "node test-llm-mock.js",
     "test:e2e": "node test-health.js"

@@ -91,8 +91,23 @@ sandboxManager.initialize().catch(() => {});
 // Start file watching
 fileSystem.startWatching();
 
-// Serve Vibe Coder as default page
+// Serve React app (production build) at /app/*
+app.use('/app', express.static(path.join(__dirname, '../web/app/dist')));
+app.get('/app', (req, res) => {
+  res.sendFile(path.join(__dirname, '../web/app/dist/index.html'));
+});
+// SPA fallback: any /app/* that isn't a static asset gets index.html
+app.get('/app/*', (req, res) => {
+  res.sendFile(path.join(__dirname, '../web/app/dist/index.html'));
+});
+
+// Serve React app as new default
 app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, '../web/app/dist/index.html'));
+});
+
+// Serve Vibe Coder
+app.get('/vibe', (req, res) => {
   res.sendFile(path.join(__dirname, '../web/vibe.html'));
 });
 
@@ -106,7 +121,7 @@ app.get('/classic', (req, res) => {
   res.sendFile(path.join(__dirname, '../web/index-modern.html'));
 });
 
-// Static files
+// Static files (legacy)
 app.use(express.static(path.join(__dirname, '../web')));
 
 // ── REST API ────────────────────────────────────────────────
