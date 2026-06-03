@@ -159,6 +159,8 @@ function useNarratorWS(audioQueue: AudioQueue) {
 
       ws.onopen = () => {
         setState(s => ({ ...s, connected: true, reconnecting: false }));
+        // Clear any previous interval before creating a new one to prevent accumulation
+        if (pingTimer.current) clearInterval(pingTimer.current);
         pingTimer.current = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
             lastPingSent.current = Date.now();
@@ -222,7 +224,8 @@ function useNarratorWS(audioQueue: AudioQueue) {
           ...s,
           status: 'narrating',
           tokens: [...s.tokens.slice(-200), msg.content ?? ''],
-          narrationText: s.narrationText + (msg.content ?? ''),
+          // Cap narrationText at ~10 KB to prevent unbounded growth in long sessions
+          narrationText: (s.narrationText + (msg.content ?? '')).slice(-10_000),
         }));
         break;
 
@@ -252,7 +255,7 @@ function useNarratorWS(audioQueue: AudioQueue) {
 
       case 'done':
       case 'complete':
-        setState(s => ({ ...s, status: 'idle', thinking: '', tokens: [] }));
+        setState(s => ({ ...s, status: 'idle', thinking: '', tokens: [], narrationText: '' }));
         break;
 
       case 'error':

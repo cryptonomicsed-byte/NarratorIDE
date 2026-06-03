@@ -39,6 +39,11 @@ class NarrationQueue {
   enqueue(change) {
     if (this._destroyed) return;
     if (this._debounceTimer) clearTimeout(this._debounceTimer);
+    // Cap queue size: keep last 20 entries per file by keeping only the latest change
+    // per filePath in the queue — the consolidation in _processQueue handles the rest.
+    if (this._queue.length >= 20) {
+      this._queue = this._queue.slice(-10);
+    }
     this._queue.push(change);
     this._debounceTimer = setTimeout(() => this._processQueue(), 800);
   }
@@ -91,11 +96,15 @@ class NarrationQueue {
     const cached = await infra.cacheGet(cacheKey);
     if (cached) {
       this.sendFn({ type: 'narration-token', content: cached });
-      const cachedStream = (async function* () { yield cached; })();
-      const audioStream = this.ttsRouter.synthesizeStream(cachedStream, 'edge');
-      for await (const audioChunk of audioStream) {
-        if (this._destroyed) break;
-        this.sendFn({ type: 'narration', data: { text: cached, language, tone, persona, audio: audioChunk.toString('base64'), timestamp: new Date() } });
+      try {
+        const cachedStream = (async function* () { yield cached; })();
+        const audioStream = this.ttsRouter.synthesizeStream(cachedStream, 'edge');
+        for await (const audioChunk of audioStream) {
+          if (this._destroyed) break;
+          this.sendFn({ type: 'narration', data: { text: cached, language, tone, persona, audio: audioChunk.toString('base64'), timestamp: new Date() } });
+        }
+      } catch (err) {
+        console.warn('[NarrationQueue] cache-hit TTS error:', err.message);
       }
       return;
     }

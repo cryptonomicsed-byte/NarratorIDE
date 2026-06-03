@@ -100,8 +100,14 @@ class WebSocketHandler {
       // Mirror the REST authMiddleware: reject if APP_API_KEY is set but not provided
       const apiKey = process.env.APP_API_KEY;
       if (apiKey) {
-        const url = new URL(req.url, 'http://localhost');
-        const provided = url.searchParams.get('api_key') || req.headers['x-api-key'];
+        let provided;
+        try {
+          const url = new URL(req.url, 'http://localhost');
+          provided = url.searchParams.get('api_key');
+        } catch {
+          // Malformed URI — fall through to header check
+        }
+        provided = provided || req.headers['x-api-key'];
         if (provided !== apiKey) {
           ws.close(4001, 'Unauthorized');
           return;
@@ -319,7 +325,9 @@ class WebSocketHandler {
 
   _handleTerminalInput(clientId, msg) {
     const client = this.clients.get(clientId);
-    const sessionId = msg.sessionId || (client && client.sessionId);
+    // Only allow access to the session bound to this client — never accept a
+    // caller-supplied sessionId that could target another client's shell.
+    const sessionId = client && client.sessionId;
     if (sessionId) {
       this.terminalManager.write(sessionId, msg.data);
     }
@@ -327,7 +335,7 @@ class WebSocketHandler {
 
   _handleTerminalResize(clientId, msg) {
     const client = this.clients.get(clientId);
-    const sessionId = msg.sessionId || (client && client.sessionId);
+    const sessionId = client && client.sessionId;
     if (sessionId) {
       this.terminalManager.resize(sessionId, msg.cols, msg.rows);
     }
@@ -335,7 +343,7 @@ class WebSocketHandler {
 
   _handleTerminalDestroy(clientId, msg) {
     const client = this.clients.get(clientId);
-    const sessionId = msg.sessionId || (client && client.sessionId);
+    const sessionId = client && client.sessionId;
     if (sessionId) {
       this.terminalManager.destroySession(sessionId);
       if (client) client.sessionId = null;
@@ -372,6 +380,13 @@ class WebSocketHandler {
     const client = this.clients.get(clientId);
     if (!client) return;
 
+    // Guard against multi-MB payloads before any diff/LLM work
+    const MAX_CODE_BYTES = 500_000; // 500 KB
+    if ((code || '').length > MAX_CODE_BYTES || (previousCode || '').length > MAX_CODE_BYTES) {
+      this._send(clientId, { type: 'error', error: 'Code payload too large for narration.' });
+      return;
+    }
+
     client.narrationQueue.enqueue({
       filePath: filename || 'untitled',
       before: previousCode || '',
@@ -380,11 +395,9 @@ class WebSocketHandler {
       tone: tone || this.narrator.currentTone,
     });
 
-    this.analytics.trackNarration(
-      language || this.narrator.currentLanguage,
-      tone || this.narrator.currentTone,
-      language || this.narrator.currentLanguage
-    );
+    const lang = language || this.narrator.currentLanguage;
+    const tone_ = tone || this.narrator.currentTone;
+    this.analytics.trackNarration(lang, tone_, tone_);
   }
 
   _handleSetPersona(clientId, msg) {

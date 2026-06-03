@@ -41,11 +41,13 @@ class SovereignTTSRouter {
 
     for await (const token of textStream) {
       buffer += token;
+      // Flush ALL complete sentences available — not just the first one
       const parts = buffer.split(SENTENCE_END_RE);
-      if (parts.length > 1) {
-        const sentence = parts.shift().trim();
-        buffer = parts.join(' ');
-        if (sentence) yield* this._generate(sentence, eng);
+      // The last element is either an incomplete sentence or empty — keep as buffer
+      buffer = parts.pop() ?? '';
+      for (const sentence of parts) {
+        const s = sentence.trim();
+        if (s) yield* this._generate(s, eng);
       }
     }
 
@@ -76,6 +78,9 @@ class SovereignTTSRouter {
         yield chunk;
       }
     } catch (err) {
+      // Reset cached instance so the next call re-initialises from scratch
+      this._edgeTTS = null;
+      this._edgeVoice = null;
       console.warn('[SovereignTTS] Edge TTS error:', err.message);
     }
   }
