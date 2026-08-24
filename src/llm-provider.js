@@ -55,6 +55,8 @@ ${codeContext}${projectInfo}`;
         return await generateHuggingFace(prompt);
       case 'grok':
         return await generateGrok(prompt);
+      case 'deepseek':
+        return await generateDeepSeek(prompt);
       default:
         console.warn(`Unknown provider: ${provider}. Falling back to Claude.`);
         return await generateClaude(prompt);
@@ -135,6 +137,21 @@ function parseGrokResponse(data) {
 }
 
 /**
+ * Parse a DeepSeek (OpenAI-compatible) chat completion response.
+ */
+function parseDeepSeekResponse(data) {
+  if (!data) return '';
+  const message = data?.choices?.[0]?.message;
+  if (message) {
+    if (typeof message.content === 'string') return message.content.trim();
+    if (Array.isArray(message.content)) {
+      return message.content.map((block) => block.text || block.content || '').join('').trim();
+    }
+  }
+  return '';
+}
+
+/**
  * Claude via Anthropic API
  */
 async function generateClaude(prompt) {
@@ -206,6 +223,30 @@ async function generateGrok(prompt) {
 
   const output = parseGrokResponse(response.data);
   if (!output) throw new Error('Grok returned no content');
+  return output;
+}
+
+/**
+ * DeepSeek via the OpenAI-compatible API
+ * Requires: DEEPSEEK_API_KEY in .env
+ * Model: DEEPSEEK_MODEL (default: deepseek-chat)
+ * See: https://platform.deepseek.com
+ */
+async function generateDeepSeek(prompt) {
+  const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
+  const baseUrl = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com';
+
+  const response = await axios.post(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
+    model,
+    messages: [{ role: 'user', content: prompt }],
+    max_tokens: 300,
+    temperature: 0.7,
+  }, {
+    headers: { Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}` }
+  });
+
+  const output = parseDeepSeekResponse(response.data);
+  if (!output) throw new Error('DeepSeek returned no content');
   return output;
 }
 

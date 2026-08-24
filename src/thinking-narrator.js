@@ -1,6 +1,10 @@
 /**
  * Thinking Narrator for NarratorIDE
- * Intercepts LLM reasoning tokens and converts them to persona-voiced narration
+ * Intercepts LLM reasoning tokens and converts them to persona-voiced narration.
+ *
+ * Two supported chunk sources:
+ *   1. Internal — ClawbotService (Kimi/Moonshot reasoning_content)
+ *   2. External — PiBridge (pi coding agent's live thinking stream, e.g. DeepSeek)
  */
 
 const { EventEmitter } = require('events');
@@ -26,12 +30,17 @@ class ThinkingNarrator extends EventEmitter {
     this.currentPersona = 'javascript';
     this.currentTone = 'casual';
 
+    /** Audio enabled for the active external session */
+    this.externalEnableAudio = false;
+
     /** Milliseconds to wait before flushing buffered thoughts */
     this.batchInterval = 2000;
   }
 
+  // ─── Internal session (Clawbot) ─────────────────────────────────────
+
   /**
-   * Start a thinking-narration session
+   * Start a thinking-narration session driven by Clawbot
    * @param {string} prompt
    * @param {object} [codeContext] - { filename, content, language }
    * @param {object} [options]
@@ -40,60 +49,119 @@ class ThinkingNarrator extends EventEmitter {
    * @param {boolean} [options.enableAudio=false]
    */
   async startSession(prompt, codeContext, options = {}) {
-    if (this.isActive) {
-      this.stopSession();
-    }
-
-    this.isActive = true;
-    if (options.persona) this.currentPersona = options.persona;
-    if (options.tone) this.currentTone = options.tone;
-
+    this.beginExternalSession(options);
     const enableAudio = options.enableAudio || false;
 
     try {
       for await (const chunk of this.clawbot.agenticCodeEdit(prompt, codeContext)) {
         if (!this.isActive) break;
-
-        switch (chunk.type) {
-          case 'thinking':
-            this.thoughtBuffer.push(chunk.content);
-            this.emit('thinking-chunk', {
-              content: chunk.content,
-              persona: this.currentPersona,
-              timestamp: new Date().toISOString(),
-            });
-            this.scheduleThoughtFlush(enableAudio);
-            break;
-
-          case 'action':
-            await this.narrateAction(chunk.content, enableAudio);
-            break;
-
-          case 'content':
-            await this.narrateOutput(chunk.content, enableAudio);
-            break;
-
-          case 'done':
-            // Flush any remaining thoughts
-            if (this.thoughtBuffer.length > 0) {
-              await this.flushThoughtBuffer(enableAudio);
-            }
-            this.emit('session-complete', {
-              persona: this.currentPersona,
-              timestamp: new Date().toISOString(),
-            });
-            this.isActive = false;
-            break;
-        }
+        await this.ingestChunk(chunk, enableAudio);
       }
     } catch (err) {
       console.error('[ThinkingNarrator] session error:', err.message);
       this.emit('error', err);
     } finally {
-      this.isActive = false;
-      this._clearTimeout();
+      await this._finalizeSession(enableAudio);
     }
   }
+
+  // ─── External session (PI bridge, HTTP, other feeds) ─────────────────
+
+  /**
+   * Begin a session whose chunks are pushed in externally via ingestChunk().
+   * @param {object} [options]
+   * @param {string} [options.persona]
+   * @param {string} [options.tone]
+   * @param {boolean} [options.enableAudio]
+   */
+  beginExternalSession(options = {}) {
+    if (this.isActive) this.stopSession();
+
+    this.isActive = true;
+    if (options.persona) this.currentPersona = options.persona;
+    if (options.tone) this.currentTone = options.tone;
+    this.externalEnableAudio = !!options.enableAudio;
+
+    this.emit('session-start', {
+      persona: this.currentPersona,
+      tone: this.currentTone,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Ingest a single chunk from an external source.
+   * @param {{type:'thinking'|'action'|'content'|'done', content?:*}} chunk
+   * @param {boolean} [enableAudio] - if omitted, uses the value set at session start
+   */
+  async ingestChunk(chunk, enableAudio) {
+    if (!this.isActive) return;
+
+    const audio = enableAudio === undefined ? this.externalEnableAudio : !!enableAudio;
+
+    switch (chunk.type) {
+      case 'thinking':
+        this.thoughtBuffer.push(chunk.content);
+        this.emit('thinking-chunk', {
+          content: chunk.content,
+          persona: this.currentPersona,
+          timestamp: new Date().toISOString(),
+        });
+        this.scheduleThoughtFlush(audio);
+        break;
+
+      case 'action':
+        await this.narrateAction(chunk.content, audio);
+        break;
+
+      case 'content':
+        await this.narrateOutput(chunk.content, audio);
+        break;
+
+      case 'done':
+        await this._finalizeSession(audio);
+        break;
+
+      default:
+        // Unknown chunk type — ignore gracefully
+        break;
+    }
+  }
+
+  /**
+   * Explicitly end an external session (idempotent).
+   * @returns {Promise<void>}
+   */
+  endExternalSession() {
+    return this._finalizeSession(this.externalEnableAudio);
+  }
+
+  /**
+   * Flush buffered thoughts, clear state, and mark the session complete.
+   * Idempotent — safe to call after an explicit 'done' chunk.
+   * @param {boolean} enableAudio
+   */
+  async _finalizeSession(enableAudio) {
+    if (!this.isActive) return;
+
+    this.isActive = false;
+    this._clearTimeout();
+
+    try {
+      if (this.thoughtBuffer.length > 0) {
+        await this.flushThoughtBuffer(enableAudio);
+      }
+    } catch (err) {
+      console.error('[ThinkingNarrator] finalize error:', err.message);
+    }
+
+    this.emit('session-complete', {
+      persona: this.currentPersona,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  // ─── Thought buffering ──────────────────────────────────────────────
 
   /**
    * Schedule a flush of the thought buffer after batchInterval
@@ -194,7 +262,7 @@ class ThinkingNarrator extends EventEmitter {
    */
   async narrateOutput(content, enableAudio = false) {
     const persona = getPersona(this.currentPersona);
-    const prompt = `Narrate this coding result in the voice of ${persona.name}. Keep it concise (1-2 sentences): ${content.substring(0, 500)}`;
+    const prompt = `Narrate this coding result in the voice of ${persona.name}. Keep it concise (1-2 sentences): ${String(content).substring(0, 500)}`;
 
     let text;
     try {
@@ -216,6 +284,8 @@ class ThinkingNarrator extends EventEmitter {
 
     this.emit('output-narration', event);
   }
+
+  // ─── Control ────────────────────────────────────────────────────────
 
   /**
    * Stop the current session

@@ -22,6 +22,7 @@ const GitManager = require('./git-manager');
 const AnalyticsService = require('./analytics-service');
 const ClawbotService = require('./clawbot-service');
 const ThinkingNarrator = require('./thinking-narrator');
+const PiBridge = require('./pi-bridge');
 const WebSocketHandler = require('./websocket-handler');
 const { VibeOrchestrator, AGENT_PERSONAS } = require('./vibe-orchestrator');
 const VibeWebSocketHandler = require('./websocket-vibe-handler');
@@ -71,10 +72,11 @@ const analytics = new AnalyticsService();
 const clawbotService = new ClawbotService();
 const personaEngine = { getPersona, getTone };
 const thinkingNarrator = new ThinkingNarrator(clawbotService, tts, personaEngine);
+const piBridge = new PiBridge(thinkingNarrator);
 
 // Initialize centralized WebSocket handler
 const wsHandler = new WebSocketHandler(
-  wss, narrator, tts, fileSystem, terminalManager, gitManager, analytics, clawbotService, thinkingNarrator
+  wss, narrator, tts, fileSystem, terminalManager, gitManager, analytics, clawbotService, thinkingNarrator, piBridge
 );
 
 // Initialize Vibe Coder (dual-model orchestrator)
@@ -156,8 +158,13 @@ app.get('/api/state', (req, res) => {
 app.get('/api/providers', (req, res) => {
   res.json({
     current: process.env.LLM_PROVIDER || 'claude',
-    available: ['claude', 'ollama', 'hf', 'grok', 'kimi'],
-    clawbot: !!clawbotService.apiKey
+    available: ['claude', 'ollama', 'hf', 'grok', 'deepseek', 'kimi'],
+    clawbot: !!clawbotService.apiKey,
+    piBridge: {
+      active: piBridge.isActive(),
+      persona: thinkingNarrator.currentPersona,
+      tone: thinkingNarrator.currentTone,
+    }
   });
 });
 
@@ -179,6 +186,34 @@ app.post('/api/narrate', async (req, res) => {
     }
   } catch (error) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ── PI Bridge (HTTP fallback for the pi extension) ─────────────
+// Accepts a single message or a batch of messages:
+//   { type: 'pi-session-start', meta: {...} }
+//   { type: 'pi-event', chunk: {...}, language?: 'javascript' }
+//   { type: 'pi-session-end' }
+app.post('/api/pi/ingest', async (req, res) => {
+  try {
+    const messages = Array.isArray(req.body) ? req.body : [req.body];
+    for (const m of messages) {
+      if (!m || typeof m !== 'object') continue;
+      switch (m.type) {
+        case 'pi-session-start':
+          piBridge.handleSessionStart(m.meta);
+          break;
+        case 'pi-event':
+          await piBridge.handleEvent(m.chunk, m.language);
+          break;
+        case 'pi-session-end':
+          await piBridge.handleSessionEnd();
+          break;
+      }
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 

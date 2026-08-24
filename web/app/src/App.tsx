@@ -185,34 +185,80 @@ function useNarratorWS() {
                           msg.data?.status === 'coding'   ? 'coding'   :
                           'connected',
                 };
+
+              // ── Raw reasoning stream (vibe coder + pi thinking feed) ──
               case 'thinking':
+              case 'thinking-chunk':
                 return {
                   ...prev,
                   thinkingText: prev.thinkingText + (msg.data?.content ?? msg.content ?? msg.text ?? ''),
                   status: 'thinking',
                 };
+
+              // ── Persona-voiced narration (vibe + narrator + pi bridge) ──
+              case 'narration':
+              case 'agent-message':
+              case 'thinking-narration':
+              case 'output-narration':
+                if (msg.data?.audio) audioQueueRef.current.enqueue(msg.data.audio);
+                if (msg.audio) audioQueueRef.current.enqueue(msg.audio);
+                return {
+                  ...prev,
+                  narrationText: (prev.narrationText + (msg.data?.text ?? msg.text ?? '') + '\n\n').slice(-10_000),
+                  status: 'narrating',
+                };
+
+              case 'action-narration':
+                return {
+                  ...prev,
+                  narrationText: (prev.narrationText + (msg.data?.text ?? msg.text ?? '') + '\n\n').slice(-10_000),
+                  status: 'narrating',
+                };
+
               case 'narration-token':
                 return {
                   ...prev,
                   narrationText: (prev.narrationText + (msg.content ?? '')).slice(-10_000),
                   status: 'narrating',
                 };
-              case 'narration':
-                if (msg.data?.audio) audioQueueRef.current.enqueue(msg.data.audio);
-                return {
-                  ...prev,
-                  narrationText: (prev.narrationText + (msg.data?.text ?? msg.text ?? '')).slice(-10_000),
-                  status: 'narrating',
-                };
+
               case 'narration_audio':
                 if (typeof msg.data === 'string') audioQueueRef.current.enqueue(msg.data);
                 return prev;
+
+              // ── Code stream (vibe coder emits top-level `content`) ──
               case 'code':
                 return {
                   ...prev,
-                  codeText: prev.codeText + (msg.data?.content ?? msg.text ?? ''),
+                  codeText: prev.codeText + (msg.data?.content ?? msg.content ?? msg.text ?? ''),
                   status: 'coding',
                 };
+
+              case 'file-complete':
+                return {
+                  ...prev,
+                  codeText: msg.code ?? msg.data?.code ?? prev.codeText,
+                  status: 'coding',
+                };
+
+              // ── Session lifecycle ──
+              case 'thinking-session-start':
+                return {
+                  ...prev,
+                  thinkingText: '',
+                  narrationText: '',
+                  codeText: '',
+                  status: 'thinking',
+                };
+
+              case 'thinking-session-complete':
+              case 'vibe-complete':
+                return {
+                  ...prev,
+                  status: prev.connected ? 'connected' : 'disconnected',
+                  thinkingText: '',
+                };
+
               case 'done':
               case 'complete':
                 return {
@@ -221,8 +267,9 @@ function useNarratorWS() {
                   thinkingText: '',
                   narrationText: '',
                 };
+
               case 'error':
-                return { ...prev, error: msg.error ?? 'Unknown error', status: 'error' };
+                return { ...prev, error: msg.error ?? msg.content ?? 'Unknown error', status: 'error' };
               default:
                 return prev;
             }
@@ -265,10 +312,11 @@ function useNarratorWS() {
 
   const triggerNarration = useCallback((prompt: string, persona?: string, tone?: string) => {
     sendMessage({
-      type: 'vibe',
+      type: 'vibe-start',
       prompt,
       persona: persona || 'rust',
       tone: tone || 'casual',
+      enableAudio: false,
     });
   }, [sendMessage]);
 

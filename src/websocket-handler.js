@@ -23,8 +23,9 @@ class WebSocketHandler {
    * @param {import('./analytics-service')} analytics
    * @param {import('./clawbot-service')} clawbotService
    * @param {import('./thinking-narrator')} thinkingNarrator
+   * @param {import('./pi-bridge')} piBridge
    */
-  constructor(wss, narrator, tts, fileSystem, terminalManager, gitManager, analytics, clawbotService, thinkingNarrator) {
+  constructor(wss, narrator, tts, fileSystem, terminalManager, gitManager, analytics, clawbotService, thinkingNarrator, piBridge) {
     this.wss = wss;
     this.narrator = narrator;
     this.tts = tts;
@@ -34,6 +35,7 @@ class WebSocketHandler {
     this.analytics = analytics;
     this.clawbotService = clawbotService;
     this.thinkingNarrator = thinkingNarrator;
+    this.piBridge = piBridge;
 
     /** @type {Map<string, {ws: WebSocket, sessionId: string|null, narrationQueue: NarrationQueue}>} */
     this.clients = new Map();
@@ -75,6 +77,9 @@ class WebSocketHandler {
     });
 
     // Thinking narrator events → broadcast
+    this.thinkingNarrator.on('session-start', (data) => {
+      this.broadcast({ type: 'thinking-session-start', data });
+    });
     this.thinkingNarrator.on('thinking-chunk', (data) => {
       this.broadcast({ type: 'thinking-chunk', data });
     });
@@ -175,6 +180,10 @@ class WebSocketHandler {
    */
   async _route(clientId, message) {
     switch (message.type) {
+      // ── System ──
+      case 'ping':
+        return this._send(clientId, { type: 'pong' });
+
       // ── Editor ──
       case 'editor-open':
         return this._handleEditorOpen(clientId, message);
@@ -248,6 +257,15 @@ class WebSocketHandler {
       // ── Thinking Narration ──
       case 'narrate-with-thinking':
         return this._handleNarrateWithThinking(clientId, message);
+
+      // ── PI Bridge (pi coding agent → NarratorIDE) ──
+      case 'pi-session-start':
+        this.piBridge.handleSessionStart(message.meta);
+        return;
+      case 'pi-event':
+        return this.piBridge.handleEvent(message.chunk, message.language);
+      case 'pi-session-end':
+        return this.piBridge.handleSessionEnd();
 
       // ── Vibe Coder ──
       case 'vibe-start':

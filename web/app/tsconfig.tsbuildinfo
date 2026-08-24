@@ -1,1 +1,1 @@
-{"root":["./src/App.tsx","./src/main.tsx","./src/types.ts","./src/components/StatusBadge.tsx","./src/components/TerminalPanel.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/statusbadge.tsx","./src/components/terminalpanel.tsx"],"version":"5.9.3"}
