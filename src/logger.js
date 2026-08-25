@@ -33,7 +33,9 @@ async function getHealth(wsHandler, narrator, tts, infra) {
       language: narrator ? narrator.currentLanguage : null,
       tone: narrator ? narrator.currentTone : null,
     },
-    tts: tts && tts.apiKey ? 'elevenlabs' : 'sovereign-tts',
+    tts: tts && typeof tts._resolveProvider === 'function'
+      ? tts._resolveProvider()
+      : (tts && tts.apiKey ? 'elevenlabs' : 'sovereign-tts'),
     llm: { provider, circuits: infra ? infra.circuitStatus() : {} },
     services: {},
   };
@@ -56,8 +58,10 @@ async function getHealth(wsHandler, narrator, tts, infra) {
     if (!process.env.ANTHROPIC_API_KEY) health.status = 'degraded';
   }
 
-  // Check Edge-TTS reachability (requires internet)
-  if (!tts || !tts.apiKey) {
+  // Check Edge-TTS reachability (requires internet) — only relevant when no
+  // ElevenLabs key and no Kokoro service are configured.
+  const resolvedTts = tts && typeof tts._resolveProvider === 'function' ? tts._resolveProvider() : null;
+  if (!tts || (!tts.apiKey && resolvedTts !== 'kokoro')) {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 2000);

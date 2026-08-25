@@ -20,6 +20,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createServer } from "node:http";
 
 // ─── Config ────────────────────────────────────────────────────────────
 
@@ -249,5 +250,74 @@ export default function (pi: ExtensionAPI) {
         );
       }
     },
+  });
+
+  // ─── Voice input: local HTTP prompt injector ─────────────────────
+  // NarratorIDE POSTs a Whisper transcript here; we turn it into a real
+  // user message via pi.sendUserMessage() (falls back to followUp when busy).
+  const PROMPT_PORT = parseInt(process.env.NARRATOR_BRIDGE_PORT || "8643", 10);
+  const TOKEN = process.env.NARRATOR_BRIDGE_TOKEN || "";
+
+  const injectPrompt = (text: string): { ok: boolean; error?: string } => {
+    try {
+      pi.sendUserMessage(text);
+      return { ok: true };
+    } catch (err: any) {
+      try {
+        pi.sendUserMessage(text, { deliverAs: "followUp" });
+        return { ok: true };
+      } catch (err2: any) {
+        return { ok: false, error: String(err2?.message || err2) };
+      }
+    }
+  };
+
+  const server = createServer((req, res) => {
+    if (req.method !== "POST" || req.url !== "/prompt") {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+      return;
+    }
+    if (!enabled) {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "bridge disabled" }));
+      return;
+    }
+
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      let parsed: any;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid json" }));
+        return;
+      }
+
+      if (TOKEN && parsed.token !== TOKEN) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      const text = String(parsed.text || "").trim();
+      if (!text) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "empty text" }));
+        return;
+      }
+
+      const result = injectPrompt(text);
+      res.writeHead(result.ok ? 200 : 409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(result));
+    });
+  });
+
+  server.listen(PROMPT_PORT, "127.0.0.1", () => {
+    lastCtx?.ui?.setStatus?.("narrator", `🎙️ voice injector on :${PROMPT_PORT}`);
+  });
+  server.on("error", () => {
+    // Port likely taken — voice injection is optional; the bridge still works.
   });
 }

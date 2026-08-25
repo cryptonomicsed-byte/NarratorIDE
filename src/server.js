@@ -23,6 +23,7 @@ const AnalyticsService = require('./analytics-service');
 const ClawbotService = require('./clawbot-service');
 const ThinkingNarrator = require('./thinking-narrator');
 const PiBridge = require('./pi-bridge');
+const WhisperSTT = require('./whisper-stt');
 const WebSocketHandler = require('./websocket-handler');
 const { VibeOrchestrator, AGENT_PERSONAS } = require('./vibe-orchestrator');
 const VibeWebSocketHandler = require('./websocket-vibe-handler');
@@ -73,6 +74,7 @@ const clawbotService = new ClawbotService();
 const personaEngine = { getPersona, getTone };
 const thinkingNarrator = new ThinkingNarrator(clawbotService, tts, personaEngine);
 const piBridge = new PiBridge(thinkingNarrator);
+const whisperStt = new WhisperSTT();
 
 // Initialize centralized WebSocket handler
 const wsHandler = new WebSocketHandler(
@@ -188,6 +190,54 @@ app.post('/api/narrate', async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
+
+// ── Voice input: transcribe (Whisper on VPS) + forward to pi ──
+app.post('/api/voice/transcribe', async (req, res) => {
+  const { audio, mimeType, forwardToPi } = req.body || {};
+  if (!audio) return res.status(400).json({ error: 'audio (base64) required' });
+
+  let buffer;
+  try {
+    buffer = Buffer.from(audio, 'base64');
+  } catch {
+    return res.status(400).json({ error: 'invalid base64 audio' });
+  }
+  if (buffer.length === 0) return res.status(400).json({ error: 'empty audio' });
+
+  const text = await whisperStt.transcribe(buffer, { mimeType: mimeType || 'audio/webm' });
+  if (!text) return res.status(502).json({ error: 'transcription failed' });
+
+  let forwarded = false;
+  if (forwardToPi) {
+    forwarded = await forwardTranscriptToPi(text);
+  }
+
+  res.json({ text, forwarded });
+});
+
+/**
+ * Forward a transcript to the pi voice-injector (local HTTP endpoint the
+ * narrator-bridge extension runs).
+ */
+async function forwardTranscriptToPi(text) {
+  const url = process.env.PI_PROMPT_URL || 'http://127.0.0.1:8643/prompt';
+  const token = process.env.NARRATOR_BRIDGE_TOKEN || '';
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, token }),
+    });
+    if (res.ok) {
+      logger.info({ text: text.slice(0, 80) }, 'Voice transcript forwarded to pi');
+      return true;
+    }
+    logger.warn({ status: res.status }, 'pi voice-injector rejected transcript');
+  } catch (err) {
+    logger.warn({ err: err.message }, 'pi voice-injector unreachable');
+  }
+  return false;
+}
 
 // ── PI Bridge (HTTP fallback for the pi extension) ─────────────
 // Accepts a single message or a batch of messages:

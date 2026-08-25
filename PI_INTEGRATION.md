@@ -119,21 +119,30 @@ curl -X POST http://localhost:3000/api/pi/ingest \
 }
 ```
 
-## Voice (TTS)
+## Voice
 
-Narration audio is synthesized by **ElevenLabs** (`eleven_flash_v2_5`), reusing the
-same key Vantage Voice uses (sourced from `~/.vv-cascade-keys.env` into `.env`).
-Each of the 8 language personas maps to a distinct premade voice (`src/tts.js`).
+### TTS (narration → speech)
+
+Two providers, selected via `TTS_PROVIDER`:
+
+| Provider | Where | Cost | Notes |
+|----------|-------|------|-------|
+| **Kokoro** *(default)* | Contabo VPS (`kokoro.89-117-74-224.sslip.io`) | free, unlimited | Open-source 82M model via Kokoro-FastAPI. Persona→voice map in `src/kokoro-tts.js`. |
+| **ElevenLabs** | `api.elevenlabs.io` | free-tier quota | Reuses Vantage Voice's key (`~/.vv-cascade-keys.env`). Persona→voice map in `src/tts.js`. |
+| `auto` | — | — | ElevenLabs if key present, else Kokoro. |
 
 Enable audio for pi narrations with `PI_BRIDGE_ENABLE_AUDIO=true`.
 
-### Open-source alternatives (optional, not wired by default)
+### STT (voice input → pi)
 
-| Engine | Notes |
-|--------|-------|
-| **Kokoro** (hexgrad) | Best quality-per-size open TTS (82M, Apache-2.0). Ideal as a keyless service on the Contabo VPS (`kokoro-js` or `kokoro-fastapi`). |
-| **Piper** (OHF-Voice) | Fast CPU TTS; ships as a static Linux binary — also a good VPS-side fallback. |
-| **Whisper** (faster-whisper / whisper.cpp) | For future **voice input** to pi/NarratorIDE (STT). |
+1. NarratorIDE UI mic button records audio (MediaRecorder).
+2. `POST /api/voice/transcribe` forwards the audio to **Whisper** on the VPS
+   (`whisper.89-117-74-224.sslip.io`, faster-whisper, OpenAI-compatible).
+3. The transcript is POSTed to the pi **voice injector**
+   (`http://127.0.0.1:8643/prompt`), which the `narrator-bridge` extension runs
+   inside the pi process.
+4. The extension calls `pi.sendUserMessage(text)` — pi treats it as a typed
+   prompt, and its DeepSeek reasoning is narrated back (closing the loop).
 
 ## Files changed
 

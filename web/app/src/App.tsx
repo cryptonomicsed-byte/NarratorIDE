@@ -59,6 +59,67 @@ function useDeviceFeatures() {
 }
 
 // ═══════════════════════════════════════════════════════════════════
+// VOICE INPUT — mic → Whisper (VPS) → pi
+// ═══════════════════════════════════════════════════════════════════
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+function useVoiceInput() {
+  const [recording, setRecording] = useState(false);
+  const [transcript, setTranscript] = useState('');
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const mediaRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+
+  const startRecording = useCallback(async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mr = new MediaRecorder(stream);
+      chunksRef.current = [];
+      mr.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
+      mr.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunksRef.current, { type: mr.mimeType || 'audio/webm' });
+        try {
+          const audio = await blobToBase64(blob);
+          const res = await fetch('/api/voice/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio, mimeType: blob.type, forwardToPi: true }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (data.text) setTranscript(data.text);
+          else setVoiceError(data.error || 'No transcript returned');
+        } catch (err) {
+          setVoiceError(String(err));
+        }
+      };
+      mr.start();
+      mediaRef.current = mr;
+      setRecording(true);
+      setVoiceError(null);
+    } catch (err) {
+      setVoiceError('Microphone denied: ' + String(err));
+    }
+  }, []);
+
+  const stopRecording = useCallback(() => {
+    if (mediaRef.current && mediaRef.current.state !== 'inactive') {
+      mediaRef.current.stop();
+    }
+    setRecording(false);
+  }, []);
+
+  return { recording, transcript, voiceError, startRecording, stopRecording };
+}
+
+// ═══════════════════════════════════════════════════════════════════
 // AUDIO QUEUE — Sequential Playback, Zero Overlap
 // ═══════════════════════════════════════════════════════════════════
 class AudioQueue {
@@ -490,6 +551,7 @@ const PERSONAS = [
 export default function App() {
   const { state, triggerNarration, clearSession } = useNarratorWS();
   const { requestWakeLock, triggerHaptic, openLocalDirectory } = useDeviceFeatures();
+  const { recording, transcript, voiceError, startRecording, stopRecording } = useVoiceInput();
   const [prompt, setPrompt] = useState('');
   const [selectedPersona, setSelectedPersona] = useState('rust');
   const narrationEndRef = useRef<HTMLDivElement>(null);
@@ -589,7 +651,30 @@ export default function App() {
           <Sparkles className="w-4 h-4" />
           {state.status === 'thinking' ? 'Thinking…' : state.status === 'coding' ? 'Forging…' : 'Generate'}
         </motion.button>
+        <motion.button
+          whileHover={{ scale: 1.03 }}
+          whileTap={{ scale: 0.97 }}
+          onClick={recording ? stopRecording : startRecording}
+          title={recording ? 'Stop and transcribe' : 'Talk to pi (voice input)'}
+          className={`flex items-center gap-2 p-2.5 rounded-xl border transition-all ${
+            recording
+              ? 'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
+              : 'bg-white/5 border-white/10 text-gray-400 hover:text-white hover:border-white/20'
+          }`}
+        >
+          <Mic className="w-4 h-4" />
+        </motion.button>
       </motion.div>
+
+      {transcript && (
+        <div className="px-5 pb-2 text-xs text-gray-300">
+          <span className="text-gray-500">🎙️ You said: </span>
+          <span className="text-gray-200">{transcript}</span>
+        </div>
+      )}
+      {voiceError && (
+        <div className="px-5 pb-2 text-xs text-red-400">🎙️ {voiceError}</div>
+      )}
 
       {/* ═══ MAIN WORKSPACE: Bento Grid ═══ */}
       <div className="flex flex-1 overflow-hidden p-4 gap-4">

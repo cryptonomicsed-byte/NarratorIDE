@@ -14,6 +14,9 @@ class TTSEngine extends EventEmitter {
     this.baseUrl = 'https://api.elevenlabs.io/v1';
     this.modelId = options.modelId || process.env.ELEVENLABS_MODEL || 'eleven_flash_v2_5';
     this.currentVoice = 'onyx'; // default voice
+    // TTS provider: 'elevenlabs' | 'kokoro' | 'auto' (ElevenLabs if key present, else Kokoro)
+    this.provider = options.provider || process.env.TTS_PROVIDER || 'auto';
+    this.kokoro = options.kokoro || null; // lazy KokoroTTS instance
     this.isAudioPlaying = false;
     
     // Voice stability settings
@@ -50,9 +53,49 @@ class TTSEngine extends EventEmitter {
   }
 
   /**
-   * Convert text to speech using ElevenLabs
+   * Resolve which provider to use for this call.
+   * @returns {'elevenlabs'|'kokoro'}
+   */
+  _resolveProvider() {
+    if (this.provider === 'kokoro') return 'kokoro';
+    if (this.provider === 'elevenlabs') return 'elevenlabs';
+    // 'auto': prefer ElevenLabs when a key is present, otherwise Kokoro
+    return this.apiKey ? 'elevenlabs' : 'kokoro';
+  }
+
+  /**
+   * Convert text to speech using the selected provider.
+   * @param {string} text
+   * @param {string} [language]
+   * @returns {Promise<Buffer|null>}
    */
   async synthesize(text, language = 'javascript') {
+    const provider = this._resolveProvider();
+    if (provider === 'kokoro') return this._synthesizeKokoro(text, language);
+    return this._synthesizeElevenLabs(text, language);
+  }
+
+  /**
+   * Self-hosted Kokoro TTS (open-source, keyless, runs on the Contabo VPS).
+   */
+  async _synthesizeKokoro(text, language) {
+    if (!this.kokoro) {
+      const KokoroTTS = require('./kokoro-tts');
+      this.kokoro = new KokoroTTS();
+    }
+    const audioBuffer = await this.kokoro.synthesize(text, language);
+    if (audioBuffer) {
+      this.emit('synthesis-complete', { text, language, audioBuffer, provider: 'kokoro' });
+    } else {
+      this.emit('skip', { reason: 'kokoro-unavailable' });
+    }
+    return audioBuffer;
+  }
+
+  /**
+   * Convert text to speech using ElevenLabs.
+   */
+  async _synthesizeElevenLabs(text, language) {
     if (!this.apiKey) {
       console.warn('ElevenLabs API key not configured. Skipping TTS.');
       this.emit('skip', { reason: 'no-api-key' });
@@ -81,7 +124,8 @@ class TTSEngine extends EventEmitter {
       this.emit('synthesis-complete', {
         text,
         language,
-        audioBuffer: response.data
+        audioBuffer: response.data,
+        provider: 'elevenlabs'
       });
 
       return response.data;
