@@ -12,6 +12,7 @@ class TTSEngine extends EventEmitter {
     super();
     this.apiKey = options.apiKey || process.env.ELEVENLABS_API_KEY;
     this.baseUrl = 'https://api.elevenlabs.io/v1';
+    this.modelId = options.modelId || process.env.ELEVENLABS_MODEL || 'eleven_flash_v2_5';
     this.currentVoice = 'onyx'; // default voice
     this.isAudioPlaying = false;
     
@@ -34,18 +35,18 @@ class TTSEngine extends EventEmitter {
    * Map voice names to ElevenLabs voice IDs
    */
   getVoiceId(voiceName) {
-    // ElevenLabs built-in voices
+    // Current ElevenLabs premade voices (verified on the free tier, 2026)
     const voices = {
-      onyx: '9BWtsMINqrJLrRacOk9x', // deep, deliberate
-      eric: 'nPczCjzI2devNBz1zQrb', // clear, professional
-      alloy: 'EXAVITQu4vr4xnSDxMaL', // young, energetic
-      shimmer: 'O6hPAvFMEG956LeYUnone', // bright, energetic
-      sage: 'pdlR1XcmOIfZ3c5gxEmP', // wise, contemplative
-      nova: 'VR6AewLTigWG4xSOukaG', // bright, uplifting
-      echo: 'lXgaAx8AJxbIRGXHk5Jz' // warm, friendly
+      onyx: 'nPczCjzI2devNBz1zQrb',     // Brian — deep, resonant (Rust)
+      eric: 'iP95p4xoKVk53GoZ742B',     // Chris — casual, down-to-earth (Go)
+      alloy: 'EXAVITQu4vr4xnSDxMaL',    // Sarah — young, professional (Python)
+      shimmer: 'IKne3meq5aSn9XLyUdCD',  // Charlie — deep, energetic (JavaScript/Lisp)
+      sage: 'pqHfZKP75CvOlQylNhV4',     // Bill — wise, mature (C)
+      nova: 'cjVigY5qzO86Huf0OWal',     // Eric — smooth, trustworthy (Java)
+      echo: 'Xb7hH8MSUJpSbSDYk0k2',     // Alice — clear, educator (TypeScript)
     };
 
-    return voices[voiceName] || voices.onyx;
+    return voices[voiceName] || voices.alloy;
   }
 
   /**
@@ -65,7 +66,7 @@ class TTSEngine extends EventEmitter {
         `${this.baseUrl}/text-to-speech/${voiceId}/stream`,
         {
           text,
-          model_id: 'eleven_monolingual_v1',
+          model_id: this.modelId,
           voice_settings: this.voiceSettings
         },
         {
@@ -154,13 +155,13 @@ class TTSEngine extends EventEmitter {
    */
   getAvailableVoices() {
     return [
-      { name: 'onyx', description: 'Deep, deliberate (Rust)' },
-      { name: 'eric', description: 'Clear, professional (Go)' },
-      { name: 'alloy', description: 'Young, energetic (Python)' },
-      { name: 'shimmer', description: 'Bright, energetic (JavaScript/Lisp)' },
-      { name: 'sage', description: 'Wise, contemplative (C)' },
-      { name: 'nova', description: 'Bright, uplifting (Java)' },
-      { name: 'echo', description: 'Warm, friendly (TypeScript)' }
+      { name: 'onyx', description: 'Brian — deep, resonant (Rust)' },
+      { name: 'eric', description: 'Chris — casual, direct (Go)' },
+      { name: 'alloy', description: 'Sarah — young, energetic (Python)' },
+      { name: 'shimmer', description: 'Charlie — deep, energetic (JavaScript/Lisp)' },
+      { name: 'sage', description: 'Bill — wise, contemplative (C)' },
+      { name: 'nova', description: 'Eric — smooth, corporate (Java)' },
+      { name: 'echo', description: 'Alice — clear, reassuring (TypeScript)' }
     ];
   }
 }

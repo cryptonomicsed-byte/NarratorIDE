@@ -143,9 +143,15 @@ function parseDeepSeekResponse(data) {
   if (!data) return '';
   const message = data?.choices?.[0]?.message;
   if (message) {
-    if (typeof message.content === 'string') return message.content.trim();
+    if (typeof message.content === 'string' && message.content.trim()) return message.content.trim();
     if (Array.isArray(message.content)) {
-      return message.content.map((block) => block.text || block.content || '').join('').trim();
+      const joined = message.content.map((block) => block.text || block.content || '').join('').trim();
+      if (joined) return joined;
+    }
+    // Reasoning models (deepseek-v4-pro) may spend the token budget on
+    // reasoning_content before emitting the final answer.
+    if (typeof message.reasoning_content === 'string' && message.reasoning_content.trim()) {
+      return message.reasoning_content.trim();
     }
   }
   return '';
@@ -235,11 +241,12 @@ async function generateGrok(prompt) {
 async function generateDeepSeek(prompt) {
   const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
   const baseUrl = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com';
+  const maxTokens = parseInt(process.env.DEEPSEEK_MAX_TOKENS || '1024', 10);
 
   const response = await axios.post(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
     model,
     messages: [{ role: 'user', content: prompt }],
-    max_tokens: 300,
+    max_tokens: maxTokens,
     temperature: 0.7,
   }, {
     headers: { Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}` }

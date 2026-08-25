@@ -119,6 +119,22 @@ curl -X POST http://localhost:3000/api/pi/ingest \
 }
 ```
 
+## Voice (TTS)
+
+Narration audio is synthesized by **ElevenLabs** (`eleven_flash_v2_5`), reusing the
+same key Vantage Voice uses (sourced from `~/.vv-cascade-keys.env` into `.env`).
+Each of the 8 language personas maps to a distinct premade voice (`src/tts.js`).
+
+Enable audio for pi narrations with `PI_BRIDGE_ENABLE_AUDIO=true`.
+
+### Open-source alternatives (optional, not wired by default)
+
+| Engine | Notes |
+|--------|-------|
+| **Kokoro** (hexgrad) | Best quality-per-size open TTS (82M, Apache-2.0). Ideal as a keyless service on the Contabo VPS (`kokoro-js` or `kokoro-fastapi`). |
+| **Piper** (OHF-Voice) | Fast CPU TTS; ships as a static Linux binary — also a good VPS-side fallback. |
+| **Whisper** (faster-whisper / whisper.cpp) | For future **voice input** to pi/NarratorIDE (STT). |
+
 ## Files changed
 
 - `src/thinking-narrator.js` — added external-session API (`beginExternalSession`,
