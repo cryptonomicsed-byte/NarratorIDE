@@ -18,7 +18,14 @@ class TTSEngine extends EventEmitter {
     this.provider = options.provider || process.env.TTS_PROVIDER || 'auto';
     this.kokoro = options.kokoro || null; // lazy KokoroTTS instance
     this.isAudioPlaying = false;
-    
+
+    // Backpressure: serialize TTS requests and drop new ones when a backlog
+    // forms, so a burst of narration events (e.g. pi's thinking stream) can't
+    // pile up concurrent synthesis calls until they all time out.
+    this._ttsChain = Promise.resolve();
+    this._ttsPending = 0;
+    this._ttsMaxPending = 4;
+
     // Voice stability settings
     this.voiceSettings = {
       stability: 0.5,
@@ -71,8 +78,29 @@ class TTSEngine extends EventEmitter {
    */
   async synthesize(text, language = 'javascript') {
     const provider = this._resolveProvider();
-    if (provider === 'kokoro') return this._synthesizeKokoro(text, language);
-    return this._synthesizeElevenLabs(text, language);
+
+    // Skip instead of queueing indefinitely: if too many requests are already
+    // waiting, drop this one so the queue drains instead of timing out.
+    if (this._ttsPending >= this._ttsMaxPending) {
+      this.emit('skip', { reason: 'tts-backlog' });
+      return null;
+    }
+
+    this._ttsPending++;
+    const run = () => {
+      try {
+        return provider === 'kokoro'
+          ? this._synthesizeKokoro(text, language)
+          : this._synthesizeElevenLabs(text, language);
+      } finally {
+        this._ttsPending--;
+      }
+    };
+
+    const result = this._ttsChain.then(run, run);
+    // Keep the chain alive even if this request throws.
+    this._ttsChain = result.catch(() => {});
+    return result;
   }
 
   /**

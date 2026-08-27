@@ -267,6 +267,26 @@ app.post('/api/pi/ingest', async (req, res) => {
   }
 });
 
+// ── PI prompt (message bar → running pi instance) ─────────────
+// Forwards a typed message from the app to the running pi agent via the
+// extension's local voice-injector endpoint, so pi answers and the response
+// streams back through the bridge.
+app.post('/api/pi/prompt', async (req, res) => {
+  try {
+    const text = String(req.body?.text || req.body?.prompt || '').trim();
+    if (!text) {
+      return res.status(400).json({ error: 'empty text' });
+    }
+    const url = process.env.PI_PROMPT_URL || 'http://127.0.0.1:8643/prompt';
+    const token = process.env.NARRATOR_BRIDGE_TOKEN || '';
+    const axios = require('axios');
+    const resp = await axios.post(url, { text, token }, { timeout: 5000 });
+    res.status(resp.status).json(resp.data);
+  } catch (err) {
+    res.status(502).json({ error: 'pi not reachable: ' + (err.message || 'unknown') });
+  }
+});
+
 // File system REST endpoints
 app.get('/api/files', async (req, res) => {
   try {

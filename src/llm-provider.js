@@ -257,4 +257,35 @@ async function generateDeepSeek(prompt) {
   return output;
 }
 
-module.exports = { generateNarration };
+/**
+ * Send a fully-formed prompt to the selected provider and return the raw
+ * completion text. Unlike generateNarration, this does NOT wrap the input in
+ * a code-diff framing — the caller controls the entire prompt.
+ */
+async function generateRaw(prompt) {
+  const provider = process.env.LLM_PROVIDER || 'claude';
+  console.log(`[LLM] Using provider: ${provider}`);
+
+  try {
+    switch (provider) {
+      case 'claude':
+        return await generateClaude(prompt);
+      case 'ollama':
+        return await generateOllama(prompt);
+      case 'hf':
+        return await generateHuggingFace(prompt);
+      case 'grok':
+        return await generateGrok(prompt);
+      case 'deepseek':
+        return await generateDeepSeek(prompt);
+      default:
+        console.warn(`Unknown provider: ${provider}. Falling back to Claude.`);
+        return await generateClaude(prompt);
+    }
+  } catch (error) {
+    console.error(`[LLM] ${provider} failed in generateRaw: ${error.message}`);
+    return '';
+  }
+}
+
+module.exports = { generateNarration, generateRaw };

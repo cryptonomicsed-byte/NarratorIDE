@@ -131,9 +131,13 @@ class AudioQueue {
     if (!this.ctx) {
       this.ctx = new AudioContext();
     }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume();
-    }
+    const resume = () => {
+      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+    };
+    resume();
+    // Browsers block audio until a user gesture; resume on the first interaction.
+    window.addEventListener('pointerdown', resume, { once: true });
+    window.addEventListener('keydown', resume, { once: true });
   }
 
   enqueue(base64Audio: string) {
@@ -184,11 +188,26 @@ class AudioQueue {
 // ═══════════════════════════════════════════════════════════════════
 // WEBSOCKET HOOK — Real Backend Connection
 // ═══════════════════════════════════════════════════════════════════
+type WorkItem = {
+  id: number;
+  kind: 'start' | 'end';
+  toolName: string;
+  detail: string;
+  isError?: boolean;
+};
+
+function toText(v: unknown): string {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  try { return JSON.stringify(v); } catch { return String(v); }
+}
+
 interface WSState {
   status: 'disconnected' | 'connecting' | 'connected' | 'thinking' | 'coding' | 'narrating' | 'error';
   thinkingText: string;
   narrationText: string;
   codeText: string;
+  workFeed: WorkItem[];
   error: string | null;
   connected: boolean;
 }
@@ -204,6 +223,7 @@ function useNarratorWS() {
     thinkingText: '',
     narrationText: '',
     codeText: '',
+    workFeed: [],
     error: null,
     connected: false,
   });
@@ -255,6 +275,33 @@ function useNarratorWS() {
                   thinkingText: prev.thinkingText + (msg.data?.content ?? msg.content ?? msg.text ?? ''),
                   status: 'thinking',
                 };
+
+              // ── Live work feed (pi's actual tool activity) ──
+              case 'work-start': {
+                const d = msg.data ?? {};
+                return {
+                  ...prev,
+                  workFeed: [...prev.workFeed.slice(-40), {
+                    id: Date.now() + Math.random(),
+                    kind: 'start',
+                    toolName: d.toolName || 'tool',
+                    detail: toText(d.args).slice(0, 140),
+                  }],
+                };
+              }
+              case 'work-end': {
+                const d = msg.data ?? {};
+                return {
+                  ...prev,
+                  workFeed: [...prev.workFeed.slice(-40), {
+                    id: Date.now() + Math.random(),
+                    kind: 'end',
+                    toolName: d.toolName || 'tool',
+                    detail: toText(d.result).slice(0, 140),
+                    isError: !!d.isError,
+                  }],
+                };
+              }
 
               // ── Persona-voiced narration (vibe + narrator + pi bridge) ──
               case 'narration':
@@ -371,15 +418,14 @@ function useNarratorWS() {
     }
   }, []);
 
-  const triggerNarration = useCallback((prompt: string, persona?: string, tone?: string) => {
-    sendMessage({
-      type: 'vibe-start',
-      prompt,
-      persona: persona || 'rust',
-      tone: tone || 'casual',
-      enableAudio: false,
-    });
-  }, [sendMessage]);
+  const triggerNarration = useCallback((prompt: string, _persona?: string, _tone?: string) => {
+    // Route through the running pi instance instead of the local vibe coder.
+    fetch('/api/pi/prompt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: prompt }),
+    }).catch(() => {});
+  }, []);
 
   const clearSession = useCallback(() => {
     audioQueueRef.current.clear();
@@ -388,6 +434,7 @@ function useNarratorWS() {
       thinkingText: '',
       narrationText: '',
       codeText: '',
+      workFeed: [],
       status: prev.connected ? 'connected' : 'disconnected',
       error: null,
     }));
@@ -627,7 +674,7 @@ export default function App() {
           value={prompt}
           onChange={e => setPrompt(e.target.value)}
           onKeyDown={e => e.key === 'Enter' && handleGenerate()}
-          placeholder="Describe the architecture or feature you want to build…"
+          placeholder="Ask pi anything — it will narrate as it works…"
           className="flex-1 px-4 py-2.5 text-sm bg-white/5 border border-white/10 rounded-xl text-white placeholder-gray-500 focus:outline-none focus:border-blue-500/50 focus:ring-2 focus:ring-blue-500/20 transition-all"
         />
         <select
@@ -649,7 +696,7 @@ export default function App() {
           className="flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-xl bg-gradient-to-r from-blue-600 to-purple-600 text-white shadow-lg shadow-blue-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
         >
           <Sparkles className="w-4 h-4" />
-          {state.status === 'thinking' ? 'Thinking…' : state.status === 'coding' ? 'Forging…' : 'Generate'}
+          {state.status === 'thinking' ? 'Thinking…' : state.status === 'coding' ? 'Working…' : 'Ask pi'}
         </motion.button>
         <motion.button
           whileHover={{ scale: 1.03 }}
@@ -729,6 +776,33 @@ export default function App() {
 
         {/* RIGHT: Narration + Terminal */}
         <motion.div layout className="flex flex-col w-[400px] shrink-0 gap-4">
+
+          {/* Live Activity Feed */}
+          <motion.div layout className="flex flex-col max-h-[180px] shrink-0 rounded-2xl border border-white/10 bg-white/5 backdrop-blur-sm overflow-hidden">
+            <div className="flex items-center gap-2 px-4 py-2 bg-white/5 border-b border-white/10">
+              <Activity className="w-4 h-4 text-green-400" />
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Live Activity</span>
+            </div>
+            <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed custom-scrollbar">
+              {state.workFeed.length === 0 ? (
+                <p className="text-gray-600 italic">pi's tool activity will appear here…</p>
+              ) : (
+                <div className="space-y-1">
+                  {state.workFeed.map(item => (
+                    <div key={item.id} className="flex gap-2 items-start">
+                      <span className={item.kind === 'start' ? 'text-green-400' : item.isError ? 'text-red-400' : 'text-blue-400'}>
+                        {item.kind === 'start' ? '▶' : item.isError ? '✖' : '✓'}
+                      </span>
+                      <span className="text-gray-300 break-all">
+                        <span className="text-gray-100 font-semibold">{item.toolName}</span>
+                        <span className="text-gray-500"> {item.detail}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </motion.div>
 
           {/* Narration Panel */}
           <motion.div layout className="flex flex-col flex-1 rounded-2xl border border-white/10 bg-white/5 backdrop-blur-sm overflow-hidden">

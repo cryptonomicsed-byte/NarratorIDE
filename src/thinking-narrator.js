@@ -8,8 +8,29 @@
  */
 
 const { EventEmitter } = require('events');
-const { generateNarration } = require('./llm-provider');
+const { generateRaw } = require('./llm-provider');
 const { getPersona } = require('./personas');
+
+// Truncate tool arguments/results into a compact, narration-safe summary.
+function summarizeArgs(args) {
+  try {
+    const s = JSON.stringify(args ?? {});
+    return s.length > 300 ? s.slice(0, 300) + '…' : s;
+  } catch {
+    return '';
+  }
+}
+
+function summarizeResult(result) {
+  try {
+    if (result == null) return '';
+    if (typeof result === 'string') return result.length > 300 ? result.slice(0, 300) + '…' : result;
+    const s = JSON.stringify(result);
+    return s.length > 300 ? s.slice(0, 300) + '…' : s;
+  } catch {
+    return '';
+  }
+}
 
 class ThinkingNarrator extends EventEmitter {
   /**
@@ -26,6 +47,9 @@ class ThinkingNarrator extends EventEmitter {
     /** @type {string[]} */
     this.thoughtBuffer = [];
     this.thoughtTimeout = null;
+    /** @type {string[]} */
+    this.outputBuffer = [];
+    this.outputTimeout = null;
     this.isActive = false;
     this.currentPersona = 'javascript';
     this.currentTone = 'casual';
@@ -91,7 +115,7 @@ class ThinkingNarrator extends EventEmitter {
 
   /**
    * Ingest a single chunk from an external source.
-   * @param {{type:'thinking'|'action'|'content'|'done', content?:*}} chunk
+   * @param {{type:'thinking'|'work'|'work_done'|'content'|'done', content?:*}} chunk
    * @param {boolean} [enableAudio] - if omitted, uses the value set at session start
    */
   async ingestChunk(chunk, enableAudio) {
@@ -110,12 +134,33 @@ class ThinkingNarrator extends EventEmitter {
         this.scheduleThoughtFlush(audio);
         break;
 
-      case 'action':
-        await this.narrateAction(chunk.content, audio);
+      case 'work':
+        this.emit('work-start', {
+          toolName: chunk.content?.toolName || chunk.content?.name || 'unknown',
+          args: chunk.content?.args ?? chunk.content?.input,
+          persona: this.currentPersona,
+          timestamp: new Date().toISOString(),
+        });
+        await this.narrateWorkStart(chunk.content, audio);
+        break;
+
+      case 'work_done':
+        this.emit('work-end', {
+          toolName: chunk.content?.toolName || chunk.content?.name || 'unknown',
+          result: chunk.content?.result,
+          isError: !!chunk.content?.isError,
+          persona: this.currentPersona,
+          timestamp: new Date().toISOString(),
+        });
+        await this.narrateWorkDone(chunk.content, audio);
         break;
 
       case 'content':
-        await this.narrateOutput(chunk.content, audio);
+        // Buffer content deltas (a single model answer arrives token-by-token)
+        // and narrate them as one output instead of firing a narration + TTS
+        // call per token.
+        this.outputBuffer.push(String(chunk.content ?? ''));
+        this.scheduleOutputFlush(audio);
         break;
 
       case 'done':
@@ -151,6 +196,9 @@ class ThinkingNarrator extends EventEmitter {
       if (this.thoughtBuffer.length > 0) {
         await this.flushThoughtBuffer(enableAudio);
       }
+      if (this.outputBuffer.length > 0) {
+        await this.flushOutputBuffer(enableAudio);
+      }
     } catch (err) {
       console.error('[ThinkingNarrator] finalize error:', err.message);
     }
@@ -174,6 +222,31 @@ class ThinkingNarrator extends EventEmitter {
         console.error('[ThinkingNarrator] flush error:', err.message);
       });
     }, this.batchInterval);
+  }
+
+  /**
+   * Schedule a flush of the output buffer after batchInterval.
+   * @param {boolean} enableAudio
+   */
+  scheduleOutputFlush(enableAudio) {
+    this._clearOutputTimeout();
+    this.outputTimeout = setTimeout(() => {
+      this.flushOutputBuffer(enableAudio).catch((err) => {
+        console.error('[ThinkingNarrator] output flush error:', err.message);
+      });
+    }, this.batchInterval);
+  }
+
+  /**
+   * Flush buffered content deltas — narrate the accumulated output once.
+   * @param {boolean} [enableAudio=false]
+   */
+  async flushOutputBuffer(enableAudio = false) {
+    if (this.outputBuffer.length === 0) return;
+    const content = this.outputBuffer.join('');
+    this.outputBuffer = [];
+    this._clearOutputTimeout();
+    await this.narrateOutput(content, enableAudio);
   }
 
   /**
@@ -204,45 +277,61 @@ class ThinkingNarrator extends EventEmitter {
   }
 
   /**
-   * Translate dry LLM reasoning into a persona-voiced thought
-   * @param {string} rawThought
+   * Summarize context into a first-person "as pi" narration line.
+   * @param {string} context - what to summarize
+   * @param {string} fallbackText - used if the LLM fails
    * @returns {Promise<string>}
    */
-  async translateThought(rawThought) {
+  async _summarize(context, fallbackText) {
     const persona = getPersona(this.currentPersona);
-    const prompt = `Translate this internal thought into the voice of ${persona.name}. Keep it brief (1-2 sentences), natural, as if thinking aloud: ${rawThought}`;
+    const prompt = `You are pi, an autonomous coding agent, narrating your own work live in first person, as if thinking out loud to a colleague. Summarize WHAT you are doing or did and WHY — the reasoning behind it. Do not repeat raw text, code, or file contents.
+
+${context}
+
+Flavor (${persona.name}): ${persona.systemPrompt}
+
+Respond with ONLY the spoken narration: first person ("I..."), 1-2 short sentences, no quotes, no markdown, no preamble, no code.`;
 
     try {
-      return await generateNarration(prompt, this.currentPersona, this.currentTone);
+      const text = await generateRaw(prompt);
+      const clean = String(text || '').trim().slice(0, 400);
+      return clean || String(fallbackText || '').trim().slice(0, 400);
     } catch (err) {
-      console.error('[ThinkingNarrator] translate error:', err.message);
-      return rawThought;
+      console.error('[ThinkingNarrator] summarize error:', err.message);
+      return String(fallbackText || '').trim().slice(0, 400);
     }
   }
 
   /**
-   * Narrate a tool call or action in persona voice
-   * @param {*} action - tool_calls delta from the LLM
+   * Summarize pi's line of thinking into a first-person narration.
+   * @param {string} rawThought
+   * @returns {Promise<string>}
+   */
+  async translateThought(rawThought) {
+    return this._summarize(
+      `Your current line of thinking:\n${String(rawThought).slice(0, 1000)}`,
+      rawThought
+    );
+  }
+
+  /**
+   * Narrate the start of a tool call as pi explaining what it's doing.
+   * @param {object} info - { toolName, args }
    * @param {boolean} [enableAudio=false]
    */
-  async narrateAction(action, enableAudio = false) {
-    const description = typeof action === 'string'
-      ? action
-      : JSON.stringify(action);
+  async narrateWorkStart(info, enableAudio = false) {
+    const toolName = info?.toolName || info?.name || 'a tool';
+    const argsText = summarizeArgs(info?.args ?? info?.input);
 
-    const persona = getPersona(this.currentPersona);
-    const prompt = `Briefly narrate this coding action in the voice of ${persona.name} (1 sentence, thinking aloud): ${description}`;
-
-    let text;
-    try {
-      text = await generateNarration(prompt, this.currentPersona, this.currentTone);
-    } catch {
-      text = `Performing action: ${description}`;
-    }
+    const text = await this._summarize(
+      `You just started a tool call.\nTool: ${toolName}\nInput: ${argsText}`,
+      `I'm running ${toolName}.`
+    );
 
     const event = {
       text,
-      action,
+      toolName,
+      args: info?.args ?? info?.input,
       persona: this.currentPersona,
       timestamp: new Date().toISOString(),
     };
@@ -256,20 +345,46 @@ class ThinkingNarrator extends EventEmitter {
   }
 
   /**
+   * Narrate the completion of a tool call as pi explaining the outcome.
+   * @param {object} info - { toolName, result, isError }
+   * @param {boolean} [enableAudio=false]
+   */
+  async narrateWorkDone(info, enableAudio = false) {
+    const toolName = info?.toolName || info?.name || 'a tool';
+    const isError = !!info?.isError;
+    const resultText = summarizeResult(info?.result);
+
+    const text = await this._summarize(
+      `You just finished the tool call "${toolName}".\nOutcome: ${isError ? 'error' : 'success'}\nResult: ${resultText}`,
+      isError ? `${toolName} hit an error.` : `${toolName} finished.`
+    );
+
+    const event = {
+      text,
+      toolName,
+      isError,
+      persona: this.currentPersona,
+      timestamp: new Date().toISOString(),
+    };
+
+    if (enableAudio) {
+      const audio = await this.tts.synthesize(text, this.currentPersona);
+      if (audio) event.audio = audio.toString('base64');
+    }
+
+    this.emit('output-narration', event);
+  }
+
+  /**
    * Narrate the final output in persona voice
    * @param {string} content
    * @param {boolean} [enableAudio=false]
    */
   async narrateOutput(content, enableAudio = false) {
-    const persona = getPersona(this.currentPersona);
-    const prompt = `Narrate this coding result in the voice of ${persona.name}. Keep it concise (1-2 sentences): ${String(content).substring(0, 500)}`;
-
-    let text;
-    try {
-      text = await generateNarration(prompt, this.currentPersona, this.currentTone);
-    } catch {
-      text = content;
-    }
+    const text = await this._summarize(
+      `You just produced this output or conclusion:\n${String(content).slice(0, 1000)}`,
+      content
+    );
 
     const event = {
       text,
@@ -293,7 +408,9 @@ class ThinkingNarrator extends EventEmitter {
   stopSession() {
     this.isActive = false;
     this.thoughtBuffer = [];
+    this.outputBuffer = [];
     this._clearTimeout();
+    this._clearOutputTimeout();
   }
 
   /**
@@ -325,6 +442,14 @@ class ThinkingNarrator extends EventEmitter {
     if (this.thoughtTimeout) {
       clearTimeout(this.thoughtTimeout);
       this.thoughtTimeout = null;
+    }
+  }
+
+  /** @private */
+  _clearOutputTimeout() {
+    if (this.outputTimeout) {
+      clearTimeout(this.outputTimeout);
+      this.outputTimeout = null;
     }
   }
 }

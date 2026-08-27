@@ -83,6 +83,13 @@ class WebSocketHandler {
     this.thinkingNarrator.on('thinking-chunk', (data) => {
       this.broadcast({ type: 'thinking-chunk', data });
     });
+    // Raw work feed (pi's actual tool activity, un-narrated)
+    this.thinkingNarrator.on('work-start', (data) => {
+      this.broadcast({ type: 'work-start', data });
+    });
+    this.thinkingNarrator.on('work-end', (data) => {
+      this.broadcast({ type: 'work-end', data });
+    });
     this.thinkingNarrator.on('thinking-narration', (data) => {
       this.broadcast({ type: 'thinking-narration', data });
     });
